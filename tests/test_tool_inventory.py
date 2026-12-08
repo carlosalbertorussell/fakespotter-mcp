@@ -7,7 +7,7 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 
-from tests.mcp_client import list_tool_names, list_tools
+from tests.mcp_client import list_tool_names, list_tools, server_info
 
 
 def _ci_check():
@@ -30,3 +30,14 @@ def test_every_tool_takes_a_single_params_object():
     # tests/mcp_client.call_tool relies on this calling convention.
     for tool in list_tools():
         assert list(tool.input_schema.get("properties", {})) == ["params"], tool.name
+
+
+def test_initialize_reports_server_name_and_version():
+    # mcp 2.x leaves serverInfo.version empty unless MCPServer(version=...) is set.
+    from utils.reporter import VERSION
+
+    info = server_info()
+    assert info is not None
+    assert info.name == "fakespotter_mcp"
+    assert info.version == VERSION
+    assert VERSION

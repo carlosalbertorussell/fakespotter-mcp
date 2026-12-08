@@ -511,6 +511,10 @@ class AnalyzeURLReputationInput(BaseModel):
     report_mode: Literal["quick", "full"] = Field("quick")
 
 
+# analyze_url_reputation: risk score at which the verdict becomes MODERATE_RISK.
+_URL_REP_MODERATE = 35
+
+
 def register_analyze_url_reputation(mcp: MCPServer) -> None:
 
     @mcp.tool(
@@ -566,6 +570,8 @@ def register_analyze_url_reputation(mcp: MCPServer) -> None:
             status_code   = None
             response_time_ms = None
             tls_valid     = True
+            # GOOD_REPUTATION needs a completed HTTPS check; see the floor below.
+            http_check_completed = False
 
             try:
                 import time
@@ -578,6 +584,7 @@ def register_analyze_url_reputation(mcp: MCPServer) -> None:
                     resp = await client.get(url)
                     response_time_ms = round((time.monotonic() - t0) * 1000, 1)
 
+                    http_check_completed = True
                     status_code  = resp.status_code
                     server_header = resp.headers.get("server", "")
                     content_type  = resp.headers.get("content-type", "")
@@ -611,21 +618,33 @@ def register_analyze_url_reputation(mcp: MCPServer) -> None:
                 flags.append("Request timeout")
             except httpx.ConnectError as conn_err:
                 if _is_tls_error(conn_err):
+                    # Evidence against the site on its own: enough for MODERATE_RISK.
                     tls_valid = False
-                    score += 20
+                    score += 35
                     flags.append("TLS/SSL certificate error — invalid or self-signed")
                 else:
                     # Unreachable host (refused, DNS failure, network down):
                     # weighted like a timeout.
                     score += 10
                     flags.append("Cannot connect — host unreachable")
+            except httpx.ProxyError as proxy_err:
+                # Fails on the analysing side, not the target's: no risk points,
+                # but the site was never checked (floor below).
+                flags.append(f"HTTP check failed at the outbound proxy (not the target): {proxy_err}")
             except httpx.HTTPError as http_err:
                 flags.append(f"HTTP check failed: {type(http_err).__name__}: {http_err}")
+
+            # Without a completed HTTPS check (proxy error, timeout, unreachable,
+            # TLS failure, other HTTP error) the domain cannot be vouched for:
+            # never report GOOD_REPUTATION, at least MODERATE_RISK.
+            if not http_check_completed and score < _URL_REP_MODERATE:
+                score = _URL_REP_MODERATE
+                flags.append("HTTPS check did not complete — reputation cannot be confirmed")
 
             score = min(100, score)
             verdict = (
                 "POOR_REPUTATION"    if score >= 50
-                else "MODERATE_RISK" if score >= 35
+                else "MODERATE_RISK" if score >= _URL_REP_MODERATE
                 else "GOOD_REPUTATION"
             )
 
@@ -638,6 +657,7 @@ def register_analyze_url_reputation(mcp: MCPServer) -> None:
                 "response_time_ms": response_time_ms,
                 "server_software": server_header or "Not disclosed",
                 "tls_valid": tls_valid,
+                "http_check_completed": http_check_completed,
                 "content_type": content_type,
                 "forensic_flags": flags,
             }

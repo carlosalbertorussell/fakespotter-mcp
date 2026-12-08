@@ -115,6 +115,10 @@ jobs:
             -H "mcp-session-id: $sid" -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
           python3 - <<'PY'
           import json
+          init = [l[5:].strip() for l in open("init.out") if l.startswith("data:")]
+          info = json.loads(init[-1])["result"]["serverInfo"]
+          print(f"serverInfo: {info}")
+          assert info.get("version"), "serverInfo.version is empty"
           lines = [l[5:].strip() for l in open("tools.out") if l.startswith("data:")]
           tools = json.loads(lines[-1])["result"]["tools"]
           print(f"{len(tools)} tools listed by the container")
