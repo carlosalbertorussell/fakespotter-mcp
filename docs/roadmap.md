@@ -340,7 +340,7 @@ Antes de S25 solo 2 de las 29 tools tenían tests que verificaban su resultado. 
 ### Dependencias
 
 - Minor de Dependabot mergeados sobre `main`: #96 (qrcode), #98 (pytest), #100 (c2pa-python), #101 (pyHanko), #102 (numpy), #104 (pydantic), #105 (yt-dlp), #106 (passporteye). Probados primero en conjunto: 203 tests, regresión 19/19, `ci_check.py` y docs sync.
-- **#103 OpenCV 4 → 5** (`opencv-python-headless>=5.1.0.95,<6`): probado con 5.1.0 sobre `main`. Pasa la suite completa, y los caminos de cv2 sin tests (ruido Laplaciano, copy-move ORB, frames de video ELA) dan resultados idénticos en 4.14 y 5.1. Pendiente de merge (confirmación del maintainer, por ser major).
+- **#103 OpenCV 4 → 5** (`opencv-python-headless>=5.1.0.95,<6`): probado con 5.1.0 sobre `main`. Pasa la suite completa, y los caminos de cv2 sin tests (ruido Laplaciano, copy-move ORB, frames de video ELA) dan resultados idénticos en 4.14 y 5.1. Mergeado tras la confirmación del maintainer.
 
 ### Arreglos
 
