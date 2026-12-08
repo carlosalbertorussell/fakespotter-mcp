@@ -238,7 +238,10 @@ async def eval_analyze_url_reputation() -> EvalResult:
         "(x-frame-options, x-content-type-options, strict-transport-security) score +10; "
         "with an HTTP 4xx/5xx (+20) that is 30, still under the 35-point MODERATE_RISK threshold. "
         "A non-resolving domain scores +30 for DNS plus +10 for the failed connection "
-        "(MODERATE_RISK). Before the httpx exception fix, every failed fetch made the tool "
+        "(MODERATE_RISK). An HTTPS check that does not complete (proxy error, timeout, "
+        "unreachable host, TLS failure) is never GOOD_REPUTATION: it is floored at "
+        "MODERATE_RISK, so a run without outbound HTTPS counts the known-good sites as FP. "
+        "Before the httpx exception fix, every failed fetch made the tool "
         "return an AttributeError instead of a verdict."
     )
     r.notes += _error_note("analyze_url_reputation")
@@ -311,7 +314,8 @@ def not_measured_url_reputation() -> EvalResult:
         "was not available when this file was generated. No FP/FN figure is claimed. "
         "Offline, the scoring rules are covered by tests/test_invoice_guard.py "
         "(good domain -> GOOD_REPUTATION, unresolvable + unreachable -> MODERATE_RISK, "
-        "TLS failure +20). Earlier versions of this file reported 0% FP/FN for this tool; "
+        "TLS failure +35 -> MODERATE_RISK, an HTTPS check that does not complete "
+        "(proxy error, timeout, unreachable) -> at least MODERATE_RISK). Earlier versions of this file reported 0% FP/FN for this tool; "
         "those numbers did not come from the real tool, which at the time returned "
         "'[FakeSpotter Error] AttributeError' on every failed fetch."
     )

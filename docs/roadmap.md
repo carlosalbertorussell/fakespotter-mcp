@@ -335,13 +335,30 @@ Antes de S25 solo 2 de las 29 tools tenían tests que verificaban su resultado. 
 
 ---
 
+## Arco S26: dependencias y arreglos rápidos (2026-12)
+
+### Dependencias
+
+- Minor de Dependabot mergeados sobre `main`: #96 (qrcode), #98 (pytest), #100 (c2pa-python), #101 (pyHanko), #102 (numpy), #104 (pydantic), #105 (yt-dlp), #106 (passporteye). Probados primero en conjunto: 203 tests, regresión 19/19, `ci_check.py` y docs sync.
+- **#103 OpenCV 4 → 5** (`opencv-python-headless>=5.1.0.95,<6`): probado con 5.1.0 sobre `main`. Pasa la suite completa, y los caminos de cv2 sin tests (ruido Laplaciano, copy-move ORB, frames de video ELA) dan resultados idénticos en 4.14 y 5.1. Pendiente de merge (confirmación del maintainer, por ser major).
+
+### Arreglos
+
+| Área | Antes | Después |
+|------|-------|---------|
+| `serverInfo.version` | vacío desde mcp 2.x | `VERSION` de `src/utils/reporter.py` (el mismo de los certificados); test vía cliente MCP y chequeo en el smoke test de Docker |
+| `analyze_url_reputation`: error TLS | +20 → `GOOD_REPUTATION` | +35 → `MODERATE_RISK` |
+| `analyze_url_reputation`: check HTTPS incompleto (proxy, timeout, host inalcanzable, otros errores HTTP) | podía dar `GOOD_REPUTATION`; el error de proxy no sumaba | nunca `GOOD_REPUTATION`: piso en `MODERATE_RISK`, con flag explícito; el error de proxy se marca como del lado del análisis, no del destino |
+
+**Estado al cierre de S26:** 29 tools · 210 tests con librerías reales
+
+---
+
 ## Pendiente
 
 - **Python 3.15** (#88, abierto a propósito): bloqueado porque onnxruntime (vía pymupdf 2.x) no tiene wheels cp315, y scikit-image (vía passporteye) tampoco, ni compila en la imagen slim. Un chequeo semanal en PyPI avisa cuando estén disponibles.
 - **Medir URL reputation** con `python scripts/eval_deterministic.py` desde un host con acceso directo a internet.
 - **Límites conocidos** (documentados):
-  - En `analyze_url_reputation`, un error TLS solo sigue dando `GOOD_REPUTATION`, y un error de proxy no suma puntos.
   - Firmas sin trust roots configurables y sin LTV.
   - Sin análisis de actualizaciones incrementales posteriores a la firma.
   - MRZ sin TD2.
-- **`serverInfo.version`** vacío desde mcp 2.x (se puede fijar con `MCPServer(version=...)`).

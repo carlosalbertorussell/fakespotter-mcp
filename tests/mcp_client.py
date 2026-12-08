@@ -7,7 +7,8 @@ the published input schema and returned as protocol content blocks, exactly
 as a real MCP client sees them. Nothing here touches server internals.
 
 This is the single place to adapt when the mcp client API changes; the tests
-themselves only use ``call_tool`` / ``list_tool_names`` / ``list_tools``.
+themselves only use ``call_tool`` / ``list_tool_names`` / ``list_tools`` /
+``server_info``.
 """
 from __future__ import annotations
 
@@ -68,6 +69,16 @@ async def _alist():
 def list_tools():
     """Tool definitions (``mcp.types.Tool``) as published by tools/list."""
     return asyncio.run(_alist())
+
+
+async def _aserver_info():
+    async with Client(_server(), mode="legacy") as client:
+        return client.server_info
+
+
+def server_info():
+    """``serverInfo`` (``mcp.types.Implementation``) from the initialize handshake."""
+    return asyncio.run(_aserver_info())
 
 
 def list_tool_names() -> list[str]:

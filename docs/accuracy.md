@@ -38,15 +38,15 @@ Parses MTA pre-evaluated auth results. Known FP source: senders with SPF pass bu
 
 **Not measured in this run.**
 
-Skipped (--skip-live): this step needs direct DNS + HTTPS access to live sites, which was not available when this file was generated. No FP/FN figure is claimed. Offline, the scoring rules are covered by tests/test_invoice_guard.py (good domain -> GOOD_REPUTATION, unresolvable + unreachable -> MODERATE_RISK, TLS failure +20). Earlier versions of this file reported 0% FP/FN for this tool; those numbers did not come from the real tool, which at the time returned '[FakeSpotter Error] AttributeError' on every failed fetch.
+Skipped (--skip-live): this step needs direct DNS + HTTPS access to live sites, which was not available when this file was generated. No FP/FN figure is claimed. Offline, the scoring rules are covered by tests/test_invoice_guard.py (good domain -> GOOD_REPUTATION, unresolvable + unreachable -> MODERATE_RISK, TLS failure +35 -> MODERATE_RISK, an HTTPS check that does not complete (proxy error, timeout, unreachable) -> at least MODERATE_RISK). Earlier versions of this file reported 0% FP/FN for this tool; those numbers did not come from the real tool, which at the time returned '[FakeSpotter Error] AttributeError' on every failed fetch.
 
 *Hand-added note (2026-11-14):* the earlier 0% figures came from a
 re-implementation of the scoring inside the eval script, not from the tool.
 A live run of the real tool was attempted when this file was regenerated,
 from a sandbox whose only egress is an HTTPS proxy. It gave TP=0 TN=3 FP=0
 FN=2, but those numbers describe the proxy: both `.invalid` domains came back
-as a proxy `502 Bad Gateway` (httpx `ProxyError`, which the tool flags but does
-not score) instead of a connection failure, and `github.com` answered with
+as a proxy `502 Bad Gateway` (httpx `ProxyError`, which at the time the tool
+flagged but did not score; since S26 it is floored at MODERATE\_RISK) instead of a connection failure, and `github.com` answered with
 the proxy's HTTP 400. Re-run `python scripts/eval_deterministic.py` from a
 host with direct Internet access to measure this tool.
 

@@ -209,23 +209,70 @@ def _resolves():
     return patch("socket.getaddrinfo", return_value=fake_dns)
 
 
-def test_url_reputation_tls_error_scores_20(web):
+def _tls_failure(request):
     import ssl
 
     import httpx
 
-    def handler(request):
-        try:
-            raise ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] self-signed")
-        except ssl.SSLError as exc:
-            raise httpx.ConnectError(str(exc), request=request) from exc
+    try:
+        raise ssl.SSLCertVerificationError(1, "[SSL: CERTIFICATE_VERIFY_FAILED] self-signed")
+    except ssl.SSLError as exc:
+        raise httpx.ConnectError(str(exc), request=request) from exc
 
-    web.handler = handler
+
+def test_url_reputation_tls_error_is_moderate_risk(web):
+    web.handler = _tls_failure
     with _resolves():
         res = call_tool("analyze_url_reputation", url="selfsigned.example.com")
-    # Resolves, TLS fails: the intended +20 risk points -> trust 80.
-    assert "(80/100) — " in res.text, res.text
+    # Resolves, TLS fails: +35 risk points -> trust 65, MODERATE_RISK (was
+    # +20 -> GOOD_REPUTATION before S26).
+    assert "(65/100) — MODERATE_RISK" in res.text, res.text
     assert "TLS/SSL certificate error — invalid or self-signed" in res.text
+
+
+def test_url_reputation_tls_error_full_report(web):
+    web.handler = _tls_failure
+    with _resolves():
+        res = call_tool("analyze_url_reputation", url="selfsigned.example.com", report_mode="full")
+    assert res.verdict == "MODERATE_RISK", res.text
+
+
+def _raise(exc_type, message):
+    def handler(request):
+        raise exc_type(message, request=request)
+
+    return handler
+
+
+@pytest.mark.parametrize(
+    "exc_name, flag",
+    [
+        ("ProxyError", "HTTP check failed at the outbound proxy (not the target)"),
+        ("ReadTimeout", "Request timeout"),
+        ("ConnectError", "Cannot connect — host unreachable"),
+        ("RemoteProtocolError", "HTTP check failed: RemoteProtocolError"),
+    ],
+)
+def test_url_reputation_incomplete_check_is_never_good(web, exc_name, flag):
+    import httpx
+
+    web.handler = _raise(getattr(httpx, exc_name), "offline test failure")
+    with _resolves():
+        res = call_tool("analyze_url_reputation", url="supplier.example.com")
+    # Resolves but the HTTPS check never completed: floored at MODERATE_RISK.
+    assert "(65/100) — MODERATE_RISK" in res.text, res.text
+    assert flag in res.text
+    assert "HTTPS check did not complete — reputation cannot be confirmed" in res.text
+
+
+def test_url_reputation_full_report_on_proxy_error(web):
+    import httpx
+
+    web.handler = _raise(httpx.ProxyError, "offline test failure")
+    with _resolves():
+        res = call_tool("analyze_url_reputation", url="supplier.example.com", report_mode="full")
+    assert res.verdict == "MODERATE_RISK", res.text
+    assert "HTTPS check did not complete — reputation cannot be confirmed" in res.text
 
 
 def test_url_reputation_quick_mode_good_domain(web):

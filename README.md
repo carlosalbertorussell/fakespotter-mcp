@@ -147,7 +147,7 @@ A forensic provider that overreaches is a liability, not a tool. The table below
 | `verify_document_integrity` | 0% FP, 0% FN by SHA-256 construction — unless the attacker also controls the reference hash |
 | `analyze_file_metadata` | File-type mismatch: deterministic. Entropy weight raised from 15→25 pts in S10 — FN rate 0% on current corpus. |
 | `check_email_headers` | Parses MTA pre-evaluated results. Does not perform live DNS lookups. Senders without DMARC score MODERATE\_RISK as a false positive. |
-| `analyze_url_reputation` | Live DNS/HTTP; FP/FN **not currently measured** (see [docs/accuracy.md](docs/accuracy.md) — the earlier 0% figure did not come from the real tool). Until the httpx exception fix, every failed fetch returned an error instead of a verdict. A TLS certificate error alone (+20) still scores GOOD\_REPUTATION; an unresolvable, unreachable domain scores MODERATE\_RISK. Behind an egress proxy, an unreachable host surfaces as a proxy error, which is flagged but not scored. |
+| `analyze_url_reputation` | Live DNS/HTTP; FP/FN **not currently measured** (see [docs/accuracy.md](docs/accuracy.md) — the earlier 0% figure did not come from the real tool). Until the httpx exception fix, every failed fetch returned an error instead of a verdict. GOOD\_REPUTATION requires a completed HTTPS check: a TLS certificate error (+35), a timeout, an unreachable host or an egress-proxy error (flagged as the proxy's, not the target's) all score at least MODERATE\_RISK. |
 
 ### Signature, timestamp and identity checks
 

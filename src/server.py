@@ -19,6 +19,8 @@ load_dotenv()
 
 from mcp.server.mcpserver import MCPServer
 
+from utils.reporter import VERSION
+
 import tools.media_tools       as _media
 import tools.financial_tools   as _financial
 import tools.network_tools     as _network
@@ -53,8 +55,11 @@ logger = logging.getLogger("fakespotter")
 # ---------------------------------------------------------------------------
 
 # mcp 2.x: transport settings (host/port) are passed to run(), not the constructor.
+# `version` is reported as serverInfo.version on initialize; it is the same
+# VERSION stamped into Forensic Certificates (src/utils/reporter.py).
 mcp = MCPServer(
     "fakespotter_mcp",
+    version=VERSION,
     instructions=(
         "FakeSpotter is a forensic suite for digital evidence authentication. "
         "The recommended workflow is FakeSpotter Invoice Guard: a four-step "
