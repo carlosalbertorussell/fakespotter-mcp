@@ -354,11 +354,29 @@ Antes de S25 solo 2 de las 29 tools tenían tests que verificaban su resultado. 
 
 ---
 
+## Arco S27: límites conocidos de firmas y MRZ (2026-12)
+
+Hecho con dos agentes en paralelo (worktrees separados), integrado y verificado en conjunto: 281 tests (desde 210), `ci_check.py`, regresión y docs sync.
+
+### Firmas (`verify_digital_signature`, `verify_rfc3161_timestamp`)
+
+- Nuevo parámetro opcional `trust_roots_pem` (bundle PEM, máx. 64 certificados) que reemplaza el almacén de confianza del sistema; un PEM mal formado devuelve un error claro.
+- Las actualizaciones incrementales posteriores a cada firma se analizan con el diff de pyHanko (`modification_level`, `modifications_permitted`); cambios no permitidos (nivel OTHER o DocMDP violado) dan el nuevo veredicto `DOCUMENT_MODIFIED_AFTER_SIGNING`, mientras que formularios, firmas adicionales, anotaciones y metadatos solo se reportan. Antes, un cambio de contenido de página posterior a la firma daba `SIGNATURE_VALID`.
+- Validación en un punto del tiempo: si el certificado del firmante venció pero la firma tiene un sello RFC 3161 confiable emitido mientras era válido, se valida a la hora del sello (`SIGNATURE_VALID` en lugar de `SIGNATURE_EXPIRED`). No aplica a `verify_rfc3161_timestamp`: un sello no puede probar la validez del certificado de su propia TSA.
+
+### MRZ (`validate_mrz`)
+
+- TD2 (ICAO 9303 Parte 6, 2×36) con dígito compuesto sobre las posiciones 1–10, 14–20 y 22–35 de la línea 2, y visas MRV-A (2×44) y MRV-B (2×36) de la Parte 7 sin dígitos de número personal ni compuesto, que la norma no define. Antes, una MRV-A genuina salía como `MRZ_CHECKSUM_FAILED`.
+- Modo imagen (`image_url`) reparado: con passporteye 2.x fallaba siempre (`to_mrz()` no existe). Ahora el texto OCR pasa por los mismos validadores que `mrz_lines`; sin MRZ legible devuelve `MRZ_NOT_FOUND` y, sin `tesseract`, un error explícito.
+
+**Estado al cierre de S27:** 29 tools · 281 tests con librerías reales
+
+---
+
 ## Pendiente
 
 - **Python 3.15** (#88, abierto a propósito): bloqueado porque onnxruntime (vía pymupdf 2.x) no tiene wheels cp315, y scikit-image (vía passporteye) tampoco, ni compila en la imagen slim. Un chequeo semanal en PyPI avisa cuando estén disponibles.
 - **Medir URL reputation** con `python scripts/eval_deterministic.py` desde un host con acceso directo a internet.
 - **Límites conocidos** (documentados):
-  - Firmas sin trust roots configurables y sin LTV.
-  - Sin análisis de actualizaciones incrementales posteriores a la firma.
-  - MRZ sin TD2.
+  - Firmas: sin LTV completo (DSS/VRI, sellos de archivo) y revocación soft-fail; un certificado de TSA vencido sigue dando `TIMESTAMP_EXPIRED`.
+  - MRZ: el modo imagen requiere el binario `tesseract` (no se instala en la imagen); las cédulas francesas `IDFRA` no se soportan.
