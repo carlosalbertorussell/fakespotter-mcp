@@ -11,7 +11,8 @@ Reference numbers:
   CVU   built in-test from the BCRA algorithm (PSP prefix 0000003, fictitious
         account 0000012345678): there is no public specimen CVU.
   MRZ   ICAO Doc 9303 specimens (Part 4 TD3 "ERIKSSON ANNA MARIA" passport,
-        Part 5 TD1 ID card).
+        Part 5 TD1 ID card, Part 6 TD2 rebuilt in-test with independent
+        check digits, Part 7 MRV-B visa layout).
 
 The reference implementations below follow the published specs and are
 checked against the specimens, so an expected failure points at the tool.
@@ -357,3 +358,227 @@ def test_mrz_format_invalid():
 def test_mrz_requires_input():
     res = call_tool("validate_mrz")
     assert res.text == "[FakeSpotter Error] Provide either mrz_lines or image_url."
+
+
+# ---------------------------------------------------------------------------
+# MRZ — TD2 (ICAO 9303 Part 6, 2 × 36) and MRV-B visas (Part 7, 2 × 36)
+#
+# Line 2 layout, 1-based: 1-9 document number, 10 check, 11-13 nationality,
+# 14-19 birth date, 20 check, 21 sex, 22-27 expiry, 28 check,
+# TD2: 29-35 optional data, 36 composite over 1-10 + 14-20 + 22-35.
+# MRV-B: 29-36 optional data, no composite.
+# Check digits below come from the in-test _icao_check, never from src/.
+# ---------------------------------------------------------------------------
+
+
+def _td2(code: str = "I<", number: str = "D23145890", optional: str = "<<<<<<<") -> list[str]:
+    assert len(code) == 2 and len(optional) == 7
+    l1 = (code + "UTO" + "ERIKSSON<<ANNA<MARIA").ljust(36, "<")
+    num9 = number[:9].ljust(9, "<")
+    if len(number) > 9:
+        # Part 6: a long number continues in the optional data; position 10 is '<'.
+        optional = (number[9:] + str(_icao_check(number)) + "<").ljust(7, "<")
+        l2 = num9 + "<"
+    else:
+        l2 = num9 + str(_icao_check(num9))
+    l2 += "UTO" + "740812" + str(_icao_check("740812")) + "F"
+    l2 += "120415" + str(_icao_check("120415")) + optional
+    l2 += str(_icao_check(l2[0:10] + l2[13:20] + l2[21:35]))
+    assert len(l1) == len(l2) == 36
+    return [l1, l2]
+
+
+TD2 = _td2()
+
+
+def _mrv_b(number: str = "L8988901C", optional: str = "<" * 8) -> list[str]:
+    l1 = "V<UTOERIKSSON<<ANNA<MARIA".ljust(36, "<")
+    l2 = number + str(_icao_check(number)) + "XXX" + "400907" + str(_icao_check("400907"))
+    l2 += "F" + "961210" + str(_icao_check("961210")) + optional
+    assert len(l2) == 36
+    return [l1, l2]
+
+
+MRV_B = _mrv_b()
+
+
+def test_td2_specimen_matches_icao_part6_example():
+    # Same characters as the ICAO 9303 Part 6 TD2 specimen.
+    assert TD2 == [
+        "I<UTOERIKSSON<<ANNA<MARIA<<<<<<<<<<<",
+        "D231458907UTO7408122F1204159<<<<<<<6",
+    ]
+
+
+def test_td2_specimen_valid():
+    res = _mrz(TD2)
+    assert res.verdict == "MRZ_VALID", res.text
+    for label in ("Document number", "Date of birth", "Expiry date", "Composite check"):
+        assert f"{label}: ✓ checksum valid" in res.text
+    quick = call_tool("validate_mrz", mrz_lines=TD2)
+    assert "MRZ_VALID [TD2_TRAVEL_DOC]" in quick.text, quick.text
+    assert "ERIKSSON ANNA MARIA, UTO" in quick.text
+    assert "4/4 checksums passed" in quick.text
+
+
+def test_td2_quick_spanish():
+    res = call_tool("validate_mrz", mrz_lines=TD2, lang="es")
+    assert res.text.startswith(
+        "✓ AUTÉNTICO / VERIFICADO (100/100) — MRZ_VALID [TD2_TRAVEL_DOC]"
+    ), res.text
+
+
+def test_td2_optional_data_is_covered_by_composite():
+    # Non-filler optional data with a composite computed over 1-10 + 14-20 + 22-35.
+    lines = _td2(optional="AB12345")
+    assert "MRZ_VALID [TD2_TRAVEL_DOC]" in call_tool("validate_mrz", mrz_lines=lines).text
+    # Changing an optional-data digit only breaks the composite.
+    res = _mrz(_mutate(lines, 1, 31))
+    assert res.verdict == "MRZ_CHECKSUM_FAILED", res.text
+    assert "Composite check: ✗ checksum FAILED" in res.text
+    assert "Expiry date: ✓ checksum valid" in res.text
+
+
+_TD2_LABELS = {"Document number", "Date of birth", "Expiry date", "Composite check"}
+
+
+@pytest.mark.parametrize("pos,label", [
+    (9, "Document number"),
+    (19, "Date of birth"),
+    (27, "Expiry date"),
+    (35, "Composite check"),
+])
+def test_td2_changed_check_digit_fails(pos, label):
+    res = _mrz(_mutate(TD2, 1, pos))
+    assert res.verdict == "MRZ_CHECKSUM_FAILED", res.text
+    assert f"{label}: ✗ checksum FAILED" in res.text, res.text
+    # Field check digits (positions 10, 20, 28) are inside the composite range,
+    # so changing one also breaks the composite; the other fields stay valid.
+    for other in _TD2_LABELS - {label, "Composite check"}:
+        assert f"{other}: ✓ checksum valid" in res.text, res.text
+    assert "Composite check: ✗ checksum FAILED" in res.text, res.text
+
+
+@pytest.mark.parametrize("pos", [3, 14, 23])
+def test_td2_changed_data_digit_fails_field_and_composite(pos):
+    res = _mrz(_mutate(TD2, 1, pos))
+    assert res.verdict == "MRZ_CHECKSUM_FAILED", res.text
+    assert "Composite check: ✗ checksum FAILED" in res.text
+
+
+def test_td2_long_document_number():
+    lines = _td2(number="D23145890734")
+    res = _mrz(lines)
+    assert res.verdict == "MRZ_VALID", res.text
+    assert "Document number: ✓ checksum valid" in res.text
+    bad = list(lines)
+    bad[1] = bad[1][:29] + ("9" if bad[1][29] != "9" else "8") + bad[1][30:]
+    res = _mrz(bad)
+    assert res.verdict == "MRZ_CHECKSUM_FAILED", res.text
+    assert "Document number: ✗ checksum FAILED" in res.text
+
+
+def test_mrv_b_visa_valid_without_composite():
+    quick = call_tool("validate_mrz", mrz_lines=MRV_B)
+    assert "MRZ_VALID [MRV_B_VISA]" in quick.text, quick.text
+    assert "3/3 checksums passed" in quick.text
+    res = _mrz(MRV_B)
+    assert res.verdict == "MRZ_VALID", res.text
+    assert "Composite check" not in res.text
+
+
+@pytest.mark.parametrize("pos,label", [
+    (9, "Document number"),
+    (19, "Date of birth"),
+    (27, "Expiry date"),
+])
+def test_mrv_b_changed_check_digit_fails(pos, label):
+    res = _mrz(_mutate(MRV_B, 1, pos))
+    assert res.verdict == "MRZ_CHECKSUM_FAILED", res.text
+    assert f"{label}: ✗ checksum FAILED" in res.text
+
+
+@pytest.mark.parametrize("lines,message", [
+    (["P<" + TD2[0][2:], TD2[1]], "expected TD2 (A, C or I) or MRV-B visa (V)"),
+    (["IDFRA" + TD2[0][5:], TD2[1]], "French national ID card (IDFRA"),
+    ([TD2[0], TD2[1][:20] + "-" + TD2[1][21:]], "characters outside A-Z, 0-9 and '<'"),
+], ids=["passport_code", "french_id", "bad_character"])
+def test_2x36_not_td2_shaped_is_format_invalid(lines, message):
+    res = _mrz(lines)
+    assert res.verdict == "MRZ_FORMAT_INVALID", res.text
+    assert message in res.text, res.text
+
+
+def test_mixed_line_lengths_are_format_invalid():
+    res = _mrz([TD2[0], TD3[1]])
+    assert res.verdict == "MRZ_FORMAT_INVALID", res.text
+    assert "TD2 or MRV-B (2×36)" in res.text
+
+
+# ---------------------------------------------------------------------------
+# MRZ — MRV-A visas (ICAO 9303 Part 7, 2 × 44, document code 'V')
+#
+# Line 2 as TD3 up to position 28; 29-44 optional data. Part 7 defines no
+# personal-number and no composite check digit, so positions 43-44 are data.
+# ---------------------------------------------------------------------------
+
+# Example from passporteye's MRZ docstring (US visa layout): positions 43-44
+# hold optional data ("85"), not check digits.
+MRV_A_US = [
+    "VIUSATRAVELER<<HAPPYPERSON<<<<<<<<<<<<<<<<<<",
+    "555123ABC6GBR6502056F04122361FLNDDDAM5803085",
+]
+
+
+def _mrv_a(number: str = "L8988901C", optional: str = "<" * 16) -> list[str]:
+    l1 = "VIUTOERIKSSON<<ANNA<MARIA".ljust(44, "<")
+    l2 = number + str(_icao_check(number)) + "XXX" + "400907" + str(_icao_check("400907"))
+    l2 += "F" + "961210" + str(_icao_check("961210")) + optional
+    assert len(l2) == 44
+    return [l1, l2]
+
+
+MRV_A = _mrv_a()
+
+
+def test_mrv_a_examples_are_valid_by_spec():
+    for _, l2 in (MRV_A_US, MRV_A):
+        assert int(l2[9]) == _icao_check(l2[0:9])
+        assert int(l2[19]) == _icao_check(l2[13:19])
+        assert int(l2[27]) == _icao_check(l2[21:27])
+    # ICAO 9303 Part 7 specimen field values, optional data left as fillers.
+    assert MRV_A[1] == "L8988901C4XXX4009078F9612109<<<<<<<<<<<<<<<<"
+
+
+@pytest.mark.parametrize("lines", [MRV_A_US, MRV_A], ids=["us_layout", "icao_specimen"])
+def test_mrv_a_visa_valid_without_personal_or_composite(lines):
+    quick = call_tool("validate_mrz", mrz_lines=lines)
+    assert "MRZ_VALID [MRV_A_VISA]" in quick.text, quick.text
+    assert "3/3 checksums passed" in quick.text
+    res = _mrz(lines)
+    assert res.verdict == "MRZ_VALID", res.text
+    assert "Composite check" not in res.text
+    assert "Personal number" not in res.text
+
+
+def test_mrv_a_optional_data_is_not_checksummed():
+    res = _mrz(_mrv_a(optional="ZE184226B<<<<<77"))
+    assert res.verdict == "MRZ_VALID", res.text
+
+
+@pytest.mark.parametrize("pos,label", [
+    (9, "Document number"),
+    (19, "Date of birth"),
+    (27, "Expiry date"),
+])
+def test_mrv_a_changed_check_digit_fails(pos, label):
+    res = _mrz(_mutate(MRV_A_US, 1, pos))
+    assert res.verdict == "MRZ_CHECKSUM_FAILED", res.text
+    assert f"{label}: ✗ checksum FAILED" in res.text, res.text
+
+
+def test_2x44_non_visa_is_still_td3():
+    # Only code 'V' leaves the TD3 path: a passport keeps all five checks.
+    quick = call_tool("validate_mrz", mrz_lines=TD3)
+    assert "MRZ_VALID [TD3_PASSPORT]" in quick.text
+    assert "5/5 checksums passed" in quick.text

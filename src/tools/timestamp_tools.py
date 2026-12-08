@@ -49,6 +49,13 @@ from pydantic import BaseModel, Field, ConfigDict
 
 from utils.i18n import i18n
 from utils.reporter import ForensicReporter
+from utils.trust_roots import (
+    MAX_TRUST_ROOTS,
+    MAX_TRUST_ROOTS_PEM_CHARS,
+    TrustRootsError,
+    describe_trust_roots,
+    parse_trust_roots_pem,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -94,7 +101,8 @@ def _tsa_signing_cert(signed_data):
     return certs[0]
 
 
-async def _verify_tst(signed_data, source: str, expected_imprint=None) -> dict:
+async def _verify_tst(signed_data, source: str, expected_imprint=None,
+                      trust_roots: list | None = None) -> dict:
     """
     Verify the SignedData of an RFC 3161 TimeStampToken with pyHanko.
 
@@ -103,6 +111,9 @@ async def _verify_tst(signed_data, source: str, expected_imprint=None) -> dict:
     signature it timestamps. Without one (a standalone .tsr), the token's own
     imprint is used, so only the token's signature and chain are checked;
     the caller compares the imprint against ``document_hash`` separately.
+
+    ``trust_roots`` (asn1crypto certificates) replace the host trust store
+    as the anchors of the TSA chain; ``None`` keeps the host trust store.
     """
     from pyhanko.sign.ades.report import AdESIndeterminate
     from pyhanko.sign.validation.generic_cms import validate_tst_signed_data
@@ -133,7 +144,10 @@ async def _verify_tst(signed_data, source: str, expected_imprint=None) -> dict:
             result["tsa_cert_valid_until"] = tsa_cert.not_valid_after.isoformat()
 
         # Validate signature, imprint and TSA chain of trust
-        vc = ValidationContext(allow_fetching=True)
+        if trust_roots is not None:
+            vc = ValidationContext(trust_roots=trust_roots, allow_fetching=True)
+        else:
+            vc = ValidationContext(allow_fetching=True)
         status = await validate_tst_signed_data(
             signed_data, vc, expected_imprint or (lambda _algo: token_imprint),
         )
@@ -173,7 +187,7 @@ async def _verify_tst(signed_data, source: str, expected_imprint=None) -> dict:
     return result
 
 
-async def _verify_tsr_bytes(tsr_bytes: bytes) -> dict:
+async def _verify_tsr_bytes(tsr_bytes: bytes, trust_roots: list | None = None) -> dict:
     """
     Verify an RFC 3161 TimeStampResp (.tsr) using pyhanko.
     Returns a dict with validity, time, TSA info, and any errors.
@@ -202,7 +216,7 @@ async def _verify_tsr_bytes(tsr_bytes: bytes) -> dict:
         detail = " ".join((str(exc) or type(exc).__name__).split())[:200]
         return _fail(f"Not a valid RFC 3161 TimeStampResp: {detail}")
 
-    return await _verify_tst(signed_data, "tsr")
+    return await _verify_tst(signed_data, "tsr", trust_roots=trust_roots)
 
 
 def _extract_timestamps_from_pdf(pdf_bytes: bytes) -> list[tuple[str, object, object]]:
@@ -281,6 +295,17 @@ class VerifyRFC3161TimestampInput(BaseModel):
             "When provided, FakeSpotter verifies that the timestamp covers this exact document."
         ),
     )
+    trust_roots_pem: str = Field(
+        "",
+        max_length=MAX_TRUST_ROOTS_PEM_CHARS,
+        description=(
+            "Optional PEM bundle of trust-root certificates (one or more "
+            "'-----BEGIN CERTIFICATE-----' blocks, at most "
+            f"{MAX_TRUST_ROOTS}). When given, the TSA certificate chain is "
+            "validated against these roots only instead of the host trust store. "
+            "Empty: host trust store."
+        ),
+    )
     lang:        Literal["en", "es"] = Field("en")
     report_mode: Literal["quick", "full"] = Field("quick")
 
@@ -313,6 +338,8 @@ def register_verify_rfc3161_timestamp(mcp: MCPServer) -> None:
           - Trusted generation time (from TSA, not signer clock)
           - Message Imprint: hash algorithm + document digest covered
           - Optional: whether the token covers a specific document hash
+          - Optional trust_roots_pem: PEM bundle of trust roots that replaces
+            the host trust store for the TSA chain
 
         Input modes (provide one):
           pdf_url:   signed PDF — timestamps extracted automatically
@@ -333,6 +360,13 @@ def register_verify_rfc3161_timestamp(mcp: MCPServer) -> None:
             import pyhanko  # noqa — trigger ImportError if missing
         except ImportError:
             return "[FakeSpotter Error] pyhanko not installed. Add pyhanko>=0.37.0,<1 to requirements.txt."
+
+        trust_roots = None
+        if params.trust_roots_pem:
+            try:
+                trust_roots = parse_trust_roots_pem(params.trust_roots_pem)
+            except TrustRootsError as exc:
+                return f"[FakeSpotter Error] Invalid trust_roots_pem: {exc}"
 
         flags:  list[str] = []
         tsr_inputs: list[bytes] = []
@@ -377,9 +411,9 @@ def register_verify_rfc3161_timestamp(mcp: MCPServer) -> None:
                 "timestamps_found": 0, "forensic_flags": flags,
             }
         else:
-            results = [await _verify_tsr_bytes(tsr) for tsr in tsr_inputs]
+            results = [await _verify_tsr_bytes(tsr, trust_roots) for tsr in tsr_inputs]
             for source, signed_data, imprint in pdf_tokens:
-                results.append(await _verify_tst(signed_data, source, imprint))
+                results.append(await _verify_tst(signed_data, source, imprint, trust_roots))
 
             hash_mismatch = False
             for i, r in enumerate(results, 1):
@@ -407,6 +441,9 @@ def register_verify_rfc3161_timestamp(mcp: MCPServer) -> None:
                     else:
                         hash_mismatch = True
                         flags.append(f"⚠ {label}: document hash MISMATCH — token covers different document")
+
+            if trust_roots is not None:
+                flags.append(describe_trust_roots(trust_roots))
 
             if all(r["valid"] for r in results) and not hash_mismatch:
                 verdict = "TIMESTAMP_VALID"

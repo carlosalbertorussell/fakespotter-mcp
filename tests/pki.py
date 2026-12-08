@@ -121,6 +121,39 @@ def expired_tsa() -> Identity:
     return _expired_from_root("FakeSpotter Expired TSA", eku=[ExtendedKeyUsageOID.TIME_STAMPING])
 
 
+@lru_cache(maxsize=1)
+def established_tsa() -> Identity:
+    """A TSA certificate from the test root, valid from 400 days ago until 10 years ahead.
+
+    Unlike ``test_pki().tsa`` (issued yesterday), it can genuinely stamp a time
+    in the past, e.g. while :func:`expired_signer` was still valid.
+    """
+    pki = test_pki()
+    root_key = serialization.load_der_private_key(pki.root.key.dump(), password=None)
+    root_name = x509.load_der_x509_certificate(pki.root.cert.dump()).subject
+    now = dt.datetime.now(dt.timezone.utc)
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    cert = _issue("FakeSpotter Established TSA", key, root_name, root_key,
+                  eku=[ExtendedKeyUsageOID.TIME_STAMPING],
+                  not_before=now - dt.timedelta(days=400))
+    return _to_asn1(cert, key)
+
+
+def to_pem(*certs: asn1_x509.Certificate) -> str:
+    """PEM bundle of the given certificates (``trust_roots_pem`` input)."""
+    from asn1crypto import pem
+
+    return "".join(pem.armor("CERTIFICATE", c.dump()).decode() for c in certs)
+
+
+@lru_cache(maxsize=1)
+def unrelated_root() -> Identity:
+    """A self-signed CA that issued nothing in the test PKI."""
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    name = _name("Unrelated Root CA")
+    return _to_asn1(_issue("Unrelated Root CA", key, name, key, ca=True), key)
+
+
 # Pytest would otherwise try to collect the factory and the dataclass.
 test_pki.__test__ = False  # type: ignore[attr-defined]
 TestPKI.__test__ = False  # type: ignore[attr-defined]
@@ -158,9 +191,17 @@ def _timestamper(tsa: Identity | None = None, fixed_dt: dt.datetime | None = Non
     )
 
 
-def sign_pdf(pdf: bytes, *, with_timestamp: bool = False, identity: Identity | None = None) -> bytes:
+def sign_pdf(pdf: bytes, *, with_timestamp: bool = False, identity: Identity | None = None,
+             field_name: str = "Signature1", tsa: Identity | None = None,
+             timestamp_dt: dt.datetime | None = None, certify_no_changes: bool = False) -> bytes:
+    """Sign ``pdf`` in a new incremental revision (PAdES, pyHanko).
+
+    ``tsa`` / ``timestamp_dt`` choose the TSA and genTime of the signature
+    timestamp (``with_timestamp``); ``certify_no_changes`` makes it a
+    certification signature with DocMDP level 1 (no changes allowed).
+    """
     from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
-    from pyhanko.sign import signers
+    from pyhanko.sign import fields, signers
     from pyhanko_certvalidator.registry import SimpleCertificateStore
 
     pki = test_pki()
@@ -169,12 +210,55 @@ def sign_pdf(pdf: bytes, *, with_timestamp: bool = False, identity: Identity | N
         signing_cert=identity.cert, signing_key=identity.key,
         cert_registry=SimpleCertificateStore.from_certs([pki.root.cert]),
     )
+    meta = signers.PdfSignatureMetadata(field_name=field_name)
+    if certify_no_changes:
+        meta = signers.PdfSignatureMetadata(field_name=field_name, certify=True,
+                                            docmdp_permissions=fields.MDPPerm.NO_CHANGES)
     writer = IncrementalPdfFileWriter(io.BytesIO(pdf))
     out = signers.sign_pdf(
-        writer, signers.PdfSignatureMetadata(field_name="Signature1"), signer=signer,
-        timestamper=_timestamper() if with_timestamp else None,
+        writer, meta, signer=signer,
+        timestamper=_timestamper(tsa, timestamp_dt) if with_timestamp else None,
     )
     return out.getvalue()
+
+
+# ---------------------------------------------------------------------------
+# Incremental updates appended after signing
+# ---------------------------------------------------------------------------
+
+def append_content_change(signed_pdf: bytes, text: bytes = b"Total: USD 9,234.56") -> bytes:
+    """Append an incremental update that replaces the page content stream.
+
+    The signed revision stays byte-for-byte intact (the signature is still
+    cryptographically valid), but what a viewer renders has changed: the
+    shadow-attack pattern pyHanko's difference analysis rates OTHER.
+    """
+    from pyhanko.pdf_utils import generic
+    from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
+
+    writer = IncrementalPdfFileWriter(io.BytesIO(signed_pdf))
+    page = writer.root["/Pages"]["/Kids"][0].get_object()
+    page["/Contents"] = writer.add_object(
+        generic.StreamObject(stream_data=b"BT /F1 14 Tf 72 720 Td (" + text + b") Tj ET"))
+    writer.update_container(page)
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+def append_signature(signed_pdf: bytes, field_name: str = "Signature2",
+                     ignore_docmdp: bool = False) -> bytes:
+    """Append a second (approval) signature by the test signer.
+
+    ``ignore_docmdp`` bypasses pyHanko's own refusal to sign a document
+    certified with "no changes", to build a DocMDP-violating file.
+    """
+    if not ignore_docmdp:
+        return sign_pdf(signed_pdf, field_name=field_name)
+    from unittest.mock import patch
+
+    with patch("pyhanko.sign.validation.read_certification_data", return_value=None):
+        return sign_pdf(signed_pdf, field_name=field_name)
 
 
 def tamper_signed_content(signed_pdf: bytes) -> bytes:
