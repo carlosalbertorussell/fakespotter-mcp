@@ -9,7 +9,7 @@ Pillow>=13.0.0,<14
 python-dotenv>=1.2.4,<2
 opencv-python-headless>=5.1.0.95,<6
 numpy>=2.5.5,<3
-uvicorn>=0.54.0,<1
+uvicorn>=0.58.0,<1
 # Dependencia directa: la importan los 6 modulos de src/tools/.
 # Hoy funciona solo porque `mcp` la arrastra; si eso cambia, rompe sin aviso.
 pydantic>=2.14.4,<3
