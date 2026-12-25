@@ -527,3 +527,155 @@ def test_pdf_timestamp_hard_fail_with_embedded_crl_is_valid(web, unsigned):
     res = _ts(web, pki.add_dss(signed, crls=[pki.make_crl()]), revocation_mode="hard-fail")
     assert res.verdict == "TIMESTAMP_VALID", res.text
     _assert_summary(res.text, "Timestamp 1", ltv=False, status="good", source="embedded")
+
+
+# ---------------------------------------------------------------------------
+# Fetcher hardening: the CRL / OCSP / issuer URLs come from certificates in
+# untrusted documents
+# ---------------------------------------------------------------------------
+
+LDAP_CRL_URL = "ldap://ldap.example.test/cn=root?certificateRevocationList"
+
+
+@pytest.mark.parametrize("mode,verdict", [("soft-fail", "SIGNATURE_VALID"),
+                                          ("hard-fail", "SIGNATURE_INVALID")])
+def test_oversized_crl_is_not_used(web, unsigned, mode, verdict):
+    from utils.pki_validation import MAX_FETCH_BYTES
+
+    # A genuine revoking CRL padded past the limit: if it were read, the
+    # signer would come out REVOKED.
+    identity = _identity("with_crl_url")
+    body = _revoking_crl(identity).dump() + b"\0" * MAX_FETCH_BYTES
+    web.serve(CRL_URL, body, "application/pkix-crl")
+    res = _sig(web, pki.sign_pdf(unsigned, identity=identity), revocation_mode=mode)
+    assert res.verdict == verdict, res.text
+    assert "REVOKED" not in res.text
+    assert CRL_URL in web.requested
+    _assert_summary(res.text, ltv=False, status="unknown", source="none")
+
+
+@pytest.mark.parametrize("mode,verdict", [("soft-fail", "SIGNATURE_VALID"),
+                                          ("hard-fail", "SIGNATURE_INVALID")])
+def test_non_http_crl_url_makes_no_request(web, unsigned, mode, verdict):
+    identity = pki.issue("LDAP Supplier SA", crl_url=LDAP_CRL_URL)
+    res = _sig(web, pki.sign_pdf(unsigned, identity=identity), revocation_mode=mode)
+    assert res.verdict == verdict, res.text
+    assert web.requested == [PDF_URL], web.requested
+    _assert_summary(res.text, ltv=False, status="unknown", source="none")
+
+
+def _run_fetch(handler, url, **kwargs):
+    import asyncio
+
+    import httpx
+
+    from utils.pki_validation import bounded_fetch
+
+    seen: list[str] = []
+
+    def recording(request):
+        seen.append(str(request.url))
+        return handler(request)
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(recording)) as client:
+            return await bounded_fetch(client, "GET", url, **kwargs)
+
+    try:
+        return asyncio.run(go()), seen
+    except Exception as exc:  # noqa: BLE001 — the test inspects it
+        return exc, seen
+
+
+@pytest.mark.parametrize("url", [LDAP_CRL_URL, "file:///etc/passwd", "data:,x", "ftp://h/x.crl",
+                                 "http:///no-host"])
+def test_fetch_refuses_non_http_without_request(url):
+    import httpx
+
+    result, seen = _run_fetch(lambda r: httpx.Response(200, content=b"x"), url)
+    assert isinstance(result, httpx.HTTPError), result
+    assert seen == []
+
+
+def test_crl_fetcher_refuses_non_http_as_failed_fetch():
+    import asyncio
+
+    import httpx
+    from pyhanko_certvalidator.errors import CRLFetchError
+
+    from utils.pki_validation import httpx_fetchers
+
+    async def go():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(
+                lambda r: pytest.fail(f"request made: {r.url}"))) as client:
+            fetcher = httpx_fetchers(client).crl_fetcher
+            with pytest.raises(CRLFetchError):
+                await fetcher._one(LDAP_CRL_URL)
+
+    asyncio.run(go())
+
+
+def test_fetch_aborts_streamed_body_without_content_length():
+    import httpx
+
+    def handler(request):
+        # A generator stream has no Content-Length: the cap applies while reading.
+        async def chunks():
+            for _ in range(1000):
+                yield b"\0" * 1024
+        return httpx.Response(200, content=chunks())
+
+    result, seen = _run_fetch(handler, "http://crl.example.test/big.crl", max_bytes=64 * 1024)
+    assert isinstance(result, httpx.HTTPError), result
+    assert "exceeds" in str(result)
+
+
+def test_fetch_refuses_large_content_length_before_reading():
+    import httpx
+
+    def handler(request):
+        return httpx.Response(200, headers={"content-length": str(10**12)},
+                              stream=httpx.ByteStream(b""))
+
+    result, _ = _run_fetch(handler, "http://crl.example.test/huge.crl")
+    assert isinstance(result, httpx.HTTPError) and "exceeds" in str(result), result
+
+
+def test_fetch_follows_capped_http_redirects():
+    import httpx
+
+    crl = pki.make_crl().dump()
+
+    def handler(request):
+        if request.url.path == "/start":
+            return httpx.Response(302, headers={"location": "https://cdn.example.test/root.crl"})
+        return httpx.Response(200, content=crl)
+
+    (body, _headers), seen = _run_fetch(handler, "http://crl.example.test/start")
+    assert body == crl
+    assert seen == ["http://crl.example.test/start", "https://cdn.example.test/root.crl"]
+
+
+def test_fetch_refuses_redirect_to_other_scheme():
+    import httpx
+
+    def handler(request):
+        return httpx.Response(302, headers={"location": "file:///etc/passwd"})
+
+    result, seen = _run_fetch(handler, "http://crl.example.test/start")
+    assert isinstance(result, httpx.HTTPError) and "non-http" in str(result), result
+    assert seen == ["http://crl.example.test/start"]
+
+
+def test_fetch_caps_redirect_loops():
+    import httpx
+
+    from utils.pki_validation import MAX_FETCH_REDIRECTS
+
+    def handler(request):
+        n = int(request.url.path.strip("/") or 0)
+        return httpx.Response(302, headers={"location": f"/{n + 1}"})
+
+    result, seen = _run_fetch(handler, "http://crl.example.test/0")
+    assert isinstance(result, httpx.HTTPError) and "redirects" in str(result), result
+    assert len(seen) == MAX_FETCH_REDIRECTS + 1

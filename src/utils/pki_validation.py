@@ -11,7 +11,10 @@ Shared long-term-validation helpers for the PKI tools
   - an httpx-based fetcher backend for pyhanko-certvalidator, so CRL, OCSP
     and issuer-certificate downloads go through the same HTTP client as the
     rest of FakeSpotter (timeouts, User-Agent) instead of a separate aiohttp
-    session;
+    session. The URLs come from certificates inside untrusted documents, so
+    only http(s) is fetched, redirects are capped and re-checked, response
+    bodies are size-capped while streaming, and requests per call are
+    bounded;
   - an independent scan of all known CRLs / OCSP responses for a revocation
     of any certificate of a validated path: a revoked certificate never
     yields a valid verdict, whatever the validation time.
@@ -23,6 +26,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import Literal
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -47,6 +51,8 @@ SOURCE_NONE = "none"
 FETCH_TIMEOUT_SECONDS = 15
 MAX_FETCH_REQUESTS = 64       # CRL + OCSP + certificate downloads per tool call
 MAX_FETCH_CERT_REQUESTS = 16  # issuer-certificate (AIA caIssuers) downloads per tool call
+MAX_FETCH_BYTES = 10 * 1024 * 1024  # per response: CRLs of large CAs run to a few MB
+MAX_FETCH_REDIRECTS = 5
 
 
 def revoked_indications() -> frozenset:
@@ -166,6 +172,57 @@ def cms_validation_material(signed_data) -> ValidationMaterial:
 # Fetching through httpx
 # ---------------------------------------------------------------------------
 
+class FetchRefused(httpx.HTTPError):
+    """A download refused before or while it was made (scheme, size, redirects)."""
+
+
+def fetchable_url(url: str) -> bool:
+    """Only absolute http(s) URLs are fetched (no ldap:, file:, data:, ...)."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return False
+    return parts.scheme.lower() in ("http", "https") and bool(parts.hostname)
+
+
+async def bounded_fetch(client: httpx.AsyncClient, method: str, url: str, *,
+                        max_bytes: int | None = None, max_redirects: int | None = None,
+                        **kwargs) -> tuple[bytes, httpx.Headers]:
+    """Download ``url`` with the safeguards untrusted URLs need.
+
+    The URL and every redirect target must be http(s); at most
+    ``max_redirects`` redirects are followed (manually, so each hop is
+    checked); the body is streamed and the download aborted once it exceeds
+    ``max_bytes`` (a larger Content-Length is refused without reading).
+    Every refusal raises :class:`FetchRefused` (an ``httpx.HTTPError``).
+    """
+    max_bytes = MAX_FETCH_BYTES if max_bytes is None else max_bytes
+    max_redirects = MAX_FETCH_REDIRECTS if max_redirects is None else max_redirects
+    for _hop in range(max_redirects + 1):
+        if not fetchable_url(url):
+            raise FetchRefused(f"refused non-http(s) URL {url[:120]!r}")
+        async with client.stream(method, url, follow_redirects=False, **kwargs) as resp:
+            if resp.is_redirect:
+                location = resp.headers.get("location", "")
+                url = str(resp.url.join(location))
+                if method.upper() != "GET":
+                    raise FetchRefused(f"refused redirect of a {method} request")
+                continue
+            resp.raise_for_status()
+            declared = resp.headers.get("content-length")
+            if declared is not None and declared.strip().isdigit() and int(declared) > max_bytes:
+                raise FetchRefused(f"response of {declared} bytes exceeds {max_bytes}")
+            chunks: list[bytes] = []
+            size = 0
+            async for chunk in resp.aiter_bytes():
+                size += len(chunk)
+                if size > max_bytes:
+                    raise FetchRefused(f"response exceeds {max_bytes} bytes")
+                chunks.append(chunk)
+            return b"".join(chunks), resp.headers
+    raise FetchRefused(f"more than {max_redirects} redirects")
+
+
 class _HttpxMixin:
     def __init__(self, client: httpx.AsyncClient, budget):
         self._client = client
@@ -176,14 +233,17 @@ class _HttpxMixin:
     def _ok_results(self):
         return [(k, v) for k, v in self._results.items() if not isinstance(v, Exception)]
 
-    async def _request(self, kind, url: str, **kwargs) -> httpx.Response:
+    async def _request(self, kind, url: str, method: str = "GET",
+                       **kwargs) -> tuple[bytes, httpx.Headers]:
+        if not fetchable_url(url):
+            # Refused without a request (and without spending the budget).
+            raise kind.value(f"Refused to fetch non-http(s) URL {url[:120]!r}")
         self._budget.charge(kind)
         try:
-            resp = await self._client.request(url=url, timeout=FETCH_TIMEOUT_SECONDS, **kwargs)
-            resp.raise_for_status()
-            return resp
+            return await bounded_fetch(self._client, method, url,
+                                       timeout=FETCH_TIMEOUT_SECONDS, **kwargs)
         except httpx.HTTPError as exc:
-            raise kind.value(f"Failed to fetch {url}: {type(exc).__name__}") from exc
+            raise kind.value(f"Failed to fetch {url}: {exc}") from exc
 
 
 def _crl_fetcher_cls():
@@ -217,9 +277,8 @@ def _crl_fetcher_cls():
 
         async def _one(self, url):
             async def task():
-                resp = await self._request(FetchKind.CRL, url, method="GET",
-                                           headers={"Accept": "application/pkix-crl"})
-                data = resp.content
+                data, _headers = await self._request(
+                    FetchKind.CRL, url, headers={"Accept": "application/pkix-crl"})
                 try:
                     if pem.detect(data):
                         _, _, data = pem.unarmor(data)
@@ -261,12 +320,12 @@ def _ocsp_fetcher_cls():
                 raise errors.OCSPFetchError("No URLs to fetch OCSP responses from")
 
             async def one(url):
-                resp = await self._request(
+                data, _headers = await self._request(
                     FetchKind.OCSP, url, method="POST", content=request.dump(),
                     headers={"Accept": "application/ocsp-response",
                              "Content-Type": "application/ocsp-request"})
                 try:
-                    return process_ocsp_response_data(resp.content, ocsp_request=request,
+                    return process_ocsp_response_data(data, ocsp_request=request,
                                                       ocsp_url=url)
                 except errors.OCSPValidationError as exc:
                     raise errors.OCSPFetchError(str(exc)) from exc
@@ -294,11 +353,11 @@ def _cert_fetcher_cls():
     class HttpxCertificateFetcher(_HttpxMixin, CertificateFetcher):
         async def fetch_certs(self, url, url_origin_type):
             async def task():
-                resp = await self._request(FetchKind.CERT, url, method="GET")
-                ctype = resp.headers.get("content-type")
+                data, headers = await self._request(FetchKind.CERT, url)
+                ctype = headers.get("content-type")
                 ctype = ctype.split(";")[0].strip() if ctype else None
                 try:
-                    return list(unpack_cert_content(resp.content, ctype, url, True))
+                    return list(unpack_cert_content(data, ctype, url, True))
                 except ValueError as exc:
                     raise errors.CertificateFetchError(
                         f"Failed to fetch certificate(s) from {url} ({url_origin_type})") from exc
@@ -530,5 +589,6 @@ def make_context(trust_roots: list | None, material: ValidationMaterial, *,
 
 def fetch_client(user_agent: str) -> httpx.AsyncClient:
     """HTTP client for CRL / OCSP / issuer-certificate downloads."""
-    return httpx.AsyncClient(follow_redirects=True, timeout=FETCH_TIMEOUT_SECONDS,
+    return httpx.AsyncClient(follow_redirects=False, max_redirects=MAX_FETCH_REDIRECTS,
+                             timeout=FETCH_TIMEOUT_SECONDS,
                              headers={"User-Agent": user_agent})
