@@ -3,4 +3,4 @@
 -r requirements.txt
 pytest>=9.2.0,<10
 # Generates QR fixtures at test time (pure Python; renders through Pillow).
-qrcode>=8.2,<9
+qrcode>=8.3.1,<9
