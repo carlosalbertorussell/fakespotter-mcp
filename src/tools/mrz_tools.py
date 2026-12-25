@@ -12,9 +12,8 @@ Supported document types:
   TD2 — Official travel documents / ID cards (2 × 36 chars, Part 6)
   MRV-A — Type A visas (2 × 44 chars, code 'V', Part 7; no composite check digit)
   MRV-B — Type B visas (2 × 36 chars, code 'V', Part 7; no composite check digit)
-
-Not supported (reported as MRZ_FORMAT_INVALID, never mis-validated):
-  pre-2021 French national ID cards ("IDFRA…", national 2 × 36 layout).
+  FRA_ID — pre-2021 French national ID cards ("IDFRA…", national,
+           non-ICAO 2 × 36 layout; own check digits, see _parse_fra_id)
 
 Two input modes:
   1. mrz_lines: already-extracted MRZ text (no external deps required)
@@ -224,10 +223,7 @@ def _parse_two_line(line1: str, line2: str) -> tuple[str, list[tuple[bool, str]]
             ], {}
         doc_kind = "MRV_A_VISA"
     elif line1.startswith("IDFRA"):
-        return "FORMAT_INVALID", [
-            (False, "French national ID card (IDFRA, 2×36) uses a national layout, "
-                    "not ICAO TD2 — not supported")
-        ], {}
+        return _parse_fra_id(line1, line2)
     elif code == "V":
         doc_kind = "MRV_B_VISA"
     elif code in "ACI":
@@ -280,6 +276,49 @@ def _parse_two_line(line1: str, line2: str) -> tuple[str, list[tuple[bool, str]]
         checks.append(_verify_field(composite_field, line2[35], "Composite check"))
 
     return doc_kind, checks, meta
+
+
+def _parse_fra_id(line1: str, line2: str) -> tuple[str, list[tuple[bool, str]], dict]:
+    """Parse and validate a French national ID card issued 1994-2021
+    (2 × 36, national layout — not ICAO TD2). Cards issued since 2021 use TD1.
+
+    Line 1 (1-based): 1-2 'ID', 3-5 'FRA', 6-30 surname,
+      31-36 administrative code (department + office of issue).
+    Line 2: 1-12 card number (1-4 issue year/month YYMM, 5-7 department,
+      8-12 sequence), 13 check digit over 1-12, 14-27 given names,
+      28-33 date of birth YYMMDD, 34 check digit over 28-33, 35 sex,
+      36 overall check digit over all 36 characters of line 1 followed by
+      positions 1-35 of line 2.
+    All check digits use the ICAO 7-3-1 algorithm. The MRZ has no expiry date
+    and no nationality field. Called by _parse_two_line once the line shape
+    (2 × 36, A-Z 0-9 '<') and the 'IDFRA' prefix are established.
+    """
+    checks: list[tuple[bool, str]] = []
+    meta: dict = {}
+
+    number    = line2[0:12]   # 1-12
+    num_check = line2[12]     # 13
+    dob       = line2[27:33]  # 28-33
+    dob_check = line2[33]     # 34
+    sex       = line2[34]     # 35
+    overall   = line2[35]     # 36
+
+    meta["doc_type"]        = "ID"
+    meta["country"]         = "FRA"
+    meta["surname"]         = line1[5:30].replace("<", " ").strip()
+    meta["given_names"]     = " ".join(line2[13:27].replace("<", " ").split())
+    meta["document_number"] = number.replace("<", "")
+    meta["administrative_code"] = line1[30:36].replace("<", "")
+    if number[:4].isdigit() and 1 <= int(number[2:4]) <= 12:
+        meta["issue_month"] = f"{number[2:4]}/{'19' if int(number[:2]) > 30 else '20'}{number[:2]}"
+    meta["date_of_birth"]   = _fmt_date(dob, century_pivot=True)
+    meta["sex"]             = {"M": "Male", "F": "Female", "<": "Unspecified"}.get(sex, sex)
+
+    checks.append(_verify_field(number, num_check, "Document number"))
+    checks.append(_verify_field(dob, dob_check, "Date of birth"))
+    checks.append(_verify_field(line1 + line2[0:35], overall, "Composite check"))
+
+    return "FRA_ID_CARD", checks, meta
 
 
 _IMAGE_MAGIC = (
@@ -340,7 +379,8 @@ def _detect_and_parse(lines: list[str]) -> tuple[str, list[tuple[bool, str]], di
     lengths = [len(l) for l in lines]
     return "FORMAT_INVALID", [
         (False, f"Unrecognized MRZ format: {len(lines)} lines of lengths {lengths}. "
-                f"Expected: TD3 or MRV-A (2×44), TD2 or MRV-B (2×36), TD1 (3×30)")
+                f"Expected: TD3 or MRV-A (2×44), TD2 or MRV-B (2×36), TD1 (3×30), "
+                f"French IDFRA ID card (2×36)")
     ], {}
 
 
@@ -403,8 +443,10 @@ def register_validate_mrz(mcp: MCPServer) -> None:
           MRV-A / MRV-B: Document number, Date of birth, Expiry date
           visas          (Part 7 defines no personal-number or composite
                          check digit; code 'V', 2×44 or 2×36)
-          French IDFRA cards (national 2×36 layout) are reported as
-          MRZ_FORMAT_INVALID rather than checked against TD2 rules.
+          French ID card Document number, Date of birth, Composite
+          (IDFRA, 2×36)  (pre-2021 national layout: the composite covers
+                         all of line 1 and positions 1-35 of line 2; this
+                         MRZ has no expiry date or nationality)
 
         Extracted metadata:
           Surname, given names, nationality, document number,

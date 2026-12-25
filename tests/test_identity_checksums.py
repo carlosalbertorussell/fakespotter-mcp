@@ -12,7 +12,9 @@ Reference numbers:
         account 0000012345678): there is no public specimen CVU.
   MRZ   ICAO Doc 9303 specimens (Part 4 TD3 "ERIKSSON ANNA MARIA" passport,
         Part 5 TD1 ID card, Part 6 TD2 rebuilt in-test with independent
-        check digits, Part 7 MRV-B visa layout).
+        check digits, Part 7 MRV-B visa layout); French pre-2021 national
+        ID card (IDFRA, 2×36) rebuilt in-test, matching passporteye's example
+        and the Wikimedia specimen's field check digits.
 
 The reference implementations below follow the published specs and are
 checked against the specimens, so an expected failure points at the tool.
@@ -500,9 +502,8 @@ def test_mrv_b_changed_check_digit_fails(pos, label):
 
 @pytest.mark.parametrize("lines,message", [
     (["P<" + TD2[0][2:], TD2[1]], "expected TD2 (A, C or I) or MRV-B visa (V)"),
-    (["IDFRA" + TD2[0][5:], TD2[1]], "French national ID card (IDFRA"),
     ([TD2[0], TD2[1][:20] + "-" + TD2[1][21:]], "characters outside A-Z, 0-9 and '<'"),
-], ids=["passport_code", "french_id", "bad_character"])
+], ids=["passport_code", "bad_character"])
 def test_2x36_not_td2_shaped_is_format_invalid(lines, message):
     res = _mrz(lines)
     assert res.verdict == "MRZ_FORMAT_INVALID", res.text
@@ -513,6 +514,135 @@ def test_mixed_line_lengths_are_format_invalid():
     res = _mrz([TD2[0], TD3[1]])
     assert res.verdict == "MRZ_FORMAT_INVALID", res.text
     assert "TD2 or MRV-B (2×36)" in res.text
+
+
+# ---------------------------------------------------------------------------
+# MRZ — French national ID card, pre-2021 (2 × 36, national non-ICAO layout)
+#
+# Line 1, 1-based: 1-2 'ID', 3-5 'FRA', 6-30 surname, 31-36 administrative
+# code (department + office). Line 2: 1-12 card number (YYMM of issue,
+# 3-character department, 5-digit sequence), 13 check over 1-12,
+# 14-27 given names, 28-33 birth date, 34 check over 28-33, 35 sex,
+# 36 overall check over line 1 (all 36) + line 2 positions 1-35.
+# Check digits come from the in-test _icao_check, never from src/.
+# ---------------------------------------------------------------------------
+
+
+def _fra_id(surname: str = "DUPONT<DURAND", admin: str = "752013",
+            number: str = "150775201234", names: str = "MARIE<<CLAIRE",
+            dob: str = "850315", sex: str = "F") -> list[str]:
+    l1 = "IDFRA" + surname.ljust(25, "<") + admin
+    l2 = number + str(_icao_check(number)) + names.ljust(14, "<")
+    l2 += dob + str(_icao_check(dob)) + sex
+    l2 += str(_icao_check(l1 + l2))
+    assert len(l1) == len(l2) == 36
+    return [l1, l2]
+
+
+FRA_ID = _fra_id()
+# Card from the Wikimedia specimen (CORINNE BERTHIER): its printed card-number
+# and birth-date check digits agree with the in-test 7-3-1 helper.
+FRA_ID_SPECIMEN = _fra_id(surname="BERTHIER", admin="<<<<<<", number="880692310285",
+                          names="CORINNE", dob="651206", sex="F")
+
+
+def test_fra_id_matches_published_examples():
+    # passporteye 2.3's FRA_ID doctest example, character for character.
+    assert FRA_ID == [
+        "IDFRADUPONT<DURAND<<<<<<<<<<<<752013",
+        "1507752012349MARIE<<CLAIRE<8503150F9",
+    ]
+    assert FRA_ID_SPECIMEN[1][:35] == "8806923102858CORINNE<<<<<<<6512068F"
+
+
+@pytest.mark.parametrize("lines", [FRA_ID, FRA_ID_SPECIMEN], ids=["passporteye", "specimen"])
+def test_fra_id_valid(lines):
+    res = _mrz(lines)
+    assert res.verdict == "MRZ_VALID", res.text
+    for label in ("Document number", "Date of birth", "Composite check"):
+        assert f"{label}: ✓ checksum valid" in res.text, res.text
+    assert "Expiry date" not in res.text
+    quick = call_tool("validate_mrz", mrz_lines=lines)
+    assert "MRZ_VALID [FRA_ID_CARD]" in quick.text, quick.text
+    assert "3/3 checksums passed" in quick.text
+
+
+def test_fra_id_fields_parsed():
+    quick = call_tool("validate_mrz", mrz_lines=FRA_ID)
+    # Surname from line 1 (compound, '<' → space), given names from line 2.
+    assert "DUPONT DURAND MARIE CLAIRE, FRA" in quick.text, quick.text
+
+
+def test_fra_id_quick_spanish():
+    res = call_tool("validate_mrz", mrz_lines=FRA_ID, lang="es")
+    assert res.text.startswith(
+        "✓ AUTÉNTICO / VERIFICADO (100/100) — MRZ_VALID [FRA_ID_CARD]"
+    ), res.text
+
+
+@pytest.mark.parametrize("pos,label", [
+    (12, "Document number"),
+    (33, "Date of birth"),
+    (35, "Composite check"),
+])
+def test_fra_id_changed_check_digit_fails(pos, label):
+    res = _mrz(_mutate(FRA_ID, 1, pos))
+    assert res.verdict == "MRZ_CHECKSUM_FAILED", res.text
+    assert f"{label}: ✗ checksum FAILED" in res.text, res.text
+    # Field check digits sit inside the overall check's range (line 2, 1-35).
+    assert "Composite check: ✗ checksum FAILED" in res.text, res.text
+    for other in {"Document number", "Date of birth"} - {label}:
+        assert f"{other}: ✓ checksum valid" in res.text, res.text
+
+
+@pytest.mark.parametrize("line,pos,field_label", [
+    (1, 3, "Document number"),       # issue month
+    (1, 11, "Document number"),      # sequence number
+    (1, 30, "Date of birth"),        # birth month
+    (0, 33, None),                   # administrative code: line 1, overall only
+], ids=["issue_month", "sequence", "birth_date", "admin_code"])
+def test_fra_id_changed_data_digit_fails(line, pos, field_label):
+    res = _mrz(_mutate(FRA_ID, line, pos))
+    assert res.verdict == "MRZ_CHECKSUM_FAILED", res.text
+    assert "Composite check: ✗ checksum FAILED" in res.text, res.text
+    if field_label:
+        assert f"{field_label}: ✗ checksum FAILED" in res.text, res.text
+    else:
+        assert "Document number: ✓ checksum valid" in res.text
+        assert "Date of birth: ✓ checksum valid" in res.text
+
+
+def test_fra_id_names_are_covered_only_by_overall_check():
+    # Line 1 surname and line 2 given names have no field check digit.
+    for line, old, new in ((0, "DUPONT", "DUPONS"), (1, "MARIE", "MARIA")):
+        forged = list(FRA_ID)
+        forged[line] = forged[line].replace(old, new)
+        res = _mrz(forged)
+        assert res.verdict == "MRZ_CHECKSUM_FAILED", res.text
+        assert "Composite check: ✗ checksum FAILED" in res.text, res.text
+        assert "Document number: ✓ checksum valid" in res.text
+
+
+def test_2x36_routing_is_unchanged_by_fra_id():
+    # Only the exact 'IDFRA' prefix leaves the TD2 / MRV-B path.
+    assert "MRZ_VALID [TD2_TRAVEL_DOC]" in call_tool("validate_mrz", mrz_lines=TD2).text
+    assert "MRZ_VALID [MRV_B_VISA]" in call_tool("validate_mrz", mrz_lines=MRV_B).text
+    # An ICAO TD2 ID card issued by France ('I<FRA') stays TD2.
+    td2_fra = _td2(code="I<")
+    td2_fra = [td2_fra[0][:2] + "FRA" + td2_fra[0][5:], td2_fra[1]]
+    assert "MRZ_VALID [TD2_TRAVEL_DOC]" in call_tool("validate_mrz", mrz_lines=td2_fra).text
+    # A TD2 'ID' card from another state is TD2, not FRA_ID.
+    td2_id = _td2(code="ID")
+    assert "MRZ_VALID [TD2_TRAVEL_DOC]" in call_tool("validate_mrz", mrz_lines=td2_id).text
+    # A TD2-shaped line 2 under an IDFRA line 1 is checked by the French rules.
+    res = _mrz(["IDFRA" + TD2[0][5:], TD2[1]])
+    assert res.verdict == "MRZ_CHECKSUM_FAILED", res.text
+    assert "[FRA_ID_CARD]" in call_tool("validate_mrz", mrz_lines=["IDFRA" + TD2[0][5:], TD2[1]]).text
+
+
+def test_fra_id_wrong_length_is_format_invalid():
+    res = _mrz([FRA_ID[0][:35], FRA_ID[1][:35]])
+    assert res.verdict == "MRZ_FORMAT_INVALID", res.text
 
 
 # ---------------------------------------------------------------------------
