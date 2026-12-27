@@ -11,7 +11,7 @@ How it works:
   1. Downloads each document (image or PDF)
   2. Extracts visual assets:
        Images: used directly
-       PDFs:   rasterized pages (via PyMuPDF) + embedded image objects
+       PDFs:   rasterized pages (via pypdfium2) + embedded image objects (via pikepdf)
   3. Computes pHash (perceptual hash) and dHash (difference hash) per asset
   4. Builds a Hamming-distance similarity matrix across all pairs
   5. Flags pairs within the match threshold (default: ≤ 10 bits out of 64)
@@ -32,7 +32,8 @@ vs legitimate reuse (same company logo, same header template).
 Dependencies:
   imagehash>=4.3,<5  (perceptual hashing)
   Pillow             (already in requirements, used by imagehash)
-  pymupdf>=2.1,<3    (already in requirements from S11, for PDF extraction)
+  pypdfium2, pikepdf (PDF rasterization and image extraction; replaced
+                      PyMuPDF, AGPL-3.0)
 """
 from __future__ import annotations
 
@@ -67,24 +68,28 @@ def _extract_images_from_bytes(data: bytes, url: str) -> list[bytes]:
     # PDF: rasterize pages + extract embedded images
     if data[:4] == b"%PDF" or url.lower().endswith(".pdf"):
         try:
-            import pymupdf
-            doc = pymupdf.open(stream=data, filetype="pdf")
-            for page_num in range(min(doc.page_count, MAX_PAGES_PER_PDF)):
-                page = doc[page_num]
-                mat  = pymupdf.Matrix(PDF_DPI / 72, PDF_DPI / 72)
-                pix  = page.get_pixmap(matrix=mat, colorspace=pymupdf.csRGB)
-                images.append(pix.tobytes("jpeg"))
-                # Also extract embedded image XObjects
-                for img in doc.get_page_images(page_num):
+            from utils import pdf_io
+            pages = pdf_io.render_pages_jpeg(data, PDF_DPI, MAX_PAGES_PER_PDF)
+            if not pages:
+                return images
+            opened = pdf_io.open_pdf(data)
+            try:
+                for page_num, page_jpeg in enumerate(pages):
+                    images.append(page_jpeg)
+                    # Also extract embedded image XObjects
                     try:
-                        xref  = img[0]
-                        base  = doc.extract_image(xref)
-                        img_bytes = base.get("image", b"")
-                        if len(img_bytes) > 1024:  # skip tiny images
-                            images.append(img_bytes)
+                        page_imgs = pdf_io.page_images(opened.pdf, page_num)
                     except Exception:
-                        pass
-            doc.close()
+                        page_imgs = []
+                    for img in page_imgs:
+                        try:
+                            img_bytes = pdf_io.extract_image_bytes(img)
+                            if len(img_bytes) > 1024:  # skip tiny images
+                                images.append(img_bytes)
+                        except Exception:
+                            pass
+            finally:
+                opened.close()
         except ImportError:
             pass
         return images

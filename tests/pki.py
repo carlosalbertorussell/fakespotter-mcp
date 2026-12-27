@@ -6,7 +6,7 @@ keys and certificates are throw-away and regenerated every run).
   - a document-signing certificate issued by it
   - a TSA certificate issued by it (critical EKU id-kp-timeStamping)
 
-Plus helpers that produce real PDFs (PyMuPDF), PAdES signatures (pyHanko)
+Plus helpers that produce real PDFs (pikepdf), PAdES signatures (pyHanko)
 and RFC 3161 responses from a local, offline TSA (pyHanko DummyTimeStamper).
 """
 from __future__ import annotations
@@ -168,15 +168,9 @@ TAMPER_MARK = b"FS-INVOICE-TOTAL-1234.56"
 
 def make_pdf(text: str = "INVOICE 0001 - Total: USD 1,234.56") -> bytes:
     """One-page PDF whose Info /Subject holds TAMPER_MARK in plain bytes."""
-    import pymupdf
+    from tests.images import make_pdf as _make_pdf
 
-    doc = pymupdf.open()
-    page = doc.new_page()
-    page.insert_text((72, 72), text, fontsize=14)
-    doc.set_metadata({"subject": TAMPER_MARK.decode()})
-    data = doc.tobytes()
-    doc.close()
-    return data
+    return _make_pdf(text, info={"subject": TAMPER_MARK.decode()})
 
 
 def _timestamper(tsa: Identity | None = None, fixed_dt: dt.datetime | None = None):

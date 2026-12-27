@@ -22,7 +22,8 @@ Signals analysed:
     JavaScript  — not expected in financial/legal documents
     Incremental updates — count and timing
 
-No new dependencies — uses PyMuPDF (added in S11).
+Dependencies: pikepdf (PDF structure; see utils/pdf_io.py). It replaced
+PyMuPDF (AGPL-3.0) with the same field meanings.
 """
 from __future__ import annotations
 
@@ -127,66 +128,93 @@ def _producer_category(producer: str) -> str:
 
 
 def _extract_pdf_metadata(pdf_bytes: bytes) -> dict:
-    """Extract all forensically relevant metadata from a PDF using PyMuPDF."""
-    import pymupdf
+    """Extract all forensically relevant metadata from a PDF (pikepdf).
 
-    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
-    meta = doc.metadata or {}
-    trailer = doc.pdf_trailer() or {}
-    perm = doc.permissions
+    Field meanings are those PyMuPDF gave before the switch (see
+    utils/pdf_io.py): ``pdf_version`` and ``incremental_updates`` are the
+    revision count, ``is_encrypted`` means a user password is required,
+    ``permissions`` is the raw /P value.
+    """
+    from utils import pdf_io
 
-    # Basic metadata
-    result: dict = {
-        "page_count":      doc.page_count,
-        "pdf_version":     doc.version_count,
-        "is_encrypted":    doc.is_encrypted,
-        "needs_pass":      doc.needs_pass,
-        "permissions":     perm,
-        "creation_date":   meta.get("creationDate", ""),
-        "mod_date":        meta.get("modDate", ""),
-        "producer":        meta.get("producer", ""),
-        "creator":         meta.get("creator", ""),
-        "author":          meta.get("author", ""),
-        "title":           meta.get("title", ""),
-        "subject":         meta.get("subject", ""),
-        "keywords":        meta.get("keywords", ""),
-        "producer_category": _producer_category(meta.get("producer", "")),
-        "has_javascript":  False,
-        "incremental_updates": doc.version_count,
-        "xref_count":      doc.xref_length(),
-    }
-
-    # Check for JavaScript
+    opened = pdf_io.open_pdf(pdf_bytes)
+    pdf = opened.pdf
     try:
-        for xref in range(1, doc.xref_length()):
+        needs_pass = opened.needs_pass
+        versions = pdf_io.version_count(pdf_bytes, opened.chain)
+        info = {}
+        if not needs_pass and pdf is not None:
             try:
-                xtype = doc.xref_object(xref, compressed=False)
-                if "JavaScript" in xtype or "/JS " in xtype:
+                info_dict = pdf.trailer.get("/Info")
+                if info_dict is not None:
+                    info = {k: pdf_io.text_string(info_dict.get("/" + k)) for k in (
+                        "CreationDate", "ModDate", "Producer", "Creator",
+                        "Author", "Title", "Subject", "Keywords")}
+            except Exception:
+                info = {}
+        if needs_pass:
+            perm = 0
+        elif pdf.is_encrypted:
+            perm = int(pdf.encryption.P)
+        else:
+            perm = -4
+        producer = info.get("Producer", "")
+
+        # Basic metadata
+        result: dict = {
+            "page_count":      pdf_io.page_count(pdf),
+            "pdf_version":     versions,
+            "is_encrypted":    needs_pass,
+            "needs_pass":      int(needs_pass),
+            "permissions":     perm,
+            "creation_date":   info.get("CreationDate", ""),
+            "mod_date":        info.get("ModDate", ""),
+            "producer":        producer,
+            "creator":         info.get("Creator", ""),
+            "author":          info.get("Author", ""),
+            "title":           info.get("Title", ""),
+            "subject":         info.get("Subject", ""),
+            "keywords":        info.get("Keywords", ""),
+            "producer_category": _producer_category(producer),
+            "has_javascript":  False,
+            "incremental_updates": versions,
+            "xref_count":      pdf_io.xref_length(opened),
+        }
+
+        # Check for JavaScript: any object whose source mentions it
+        try:
+            for src in pdf_io.object_sources(pdf):
+                if "JavaScript" in src or "/JS " in src:
                     result["has_javascript"] = True
                     break
-            except Exception:
-                continue
-    except Exception:
-        pass
+        except Exception:
+            pass
 
-    # XMP metadata (secondary timestamp source)
-    try:
-        xmp = doc.get_xml_metadata()
-        result["xmp_available"] = bool(xmp)
-        if xmp:
-            # Extract XMP CreateDate and MetadataDate
-            # (element form <xmp:CreateDate>..</xmp:CreateDate> or attribute
-            # form xmp:CreateDate="..." on rdf:Description)
-            def _xmp_value(tag: str) -> str:
-                m = (re.search(rf"<xmp:{tag}>\s*(.*?)\s*</xmp:{tag}>", xmp, re.S)
-                     or re.search(rf"\bxmp:{tag}\s*=\s*[\"']([^\"']*)[\"']", xmp))
-                return m.group(1).strip() if m else ""
-            result["xmp_create_date"] = _xmp_value("CreateDate")
-            result["xmp_modify_date"] = _xmp_value("ModifyDate")
-    except Exception:
-        result["xmp_available"] = False
-
-    doc.close()
+        # XMP metadata (secondary timestamp source)
+        try:
+            if needs_pass or pdf is None:
+                raise ValueError("encrypted")
+            stream = pdf.Root.get("/Metadata")
+            if stream is None:
+                xmp = ""
+            else:
+                xmp = stream.read_bytes().decode("utf-8", errors="replace")
+                xmp = xmp.split("\x00", 1)[0]
+            result["xmp_available"] = bool(xmp)
+            if xmp:
+                # Extract XMP CreateDate and MetadataDate
+                # (element form <xmp:CreateDate>..</xmp:CreateDate> or attribute
+                # form xmp:CreateDate="..." on rdf:Description)
+                def _xmp_value(tag: str) -> str:
+                    m = (re.search(rf"<xmp:{tag}>\s*(.*?)\s*</xmp:{tag}>", xmp, re.S)
+                         or re.search(rf"\bxmp:{tag}\s*=\s*[\"']([^\"']*)[\"']", xmp))
+                    return m.group(1).strip() if m else ""
+                result["xmp_create_date"] = _xmp_value("CreateDate")
+                result["xmp_modify_date"] = _xmp_value("ModifyDate")
+        except Exception:
+            result["xmp_available"] = False
+    finally:
+        opened.close()
     return result
 
 
@@ -345,7 +373,7 @@ def register_analyze_pdf_metadata(mcp: MCPServer) -> None:
             Author, Title, Subject fields
 
         No external network calls — analysis is entirely local.
-        Requires PyMuPDF (added in S11).
+        Requires pikepdf.
 
         Verdicts:
           METADATA_CONSISTENT   — no forensic signals detected
@@ -373,8 +401,8 @@ def register_analyze_pdf_metadata(mcp: MCPServer) -> None:
                 raw_meta = _extract_pdf_metadata(pdf_bytes)
             except ImportError:
                 return (
-                    "[FakeSpotter Error] PyMuPDF not installed. "
-                    "Add pymupdf>=2.1,<3 to requirements.txt."
+                    "[FakeSpotter Error] pikepdf not installed. "
+                    "Add pikepdf>=10.19.0,<11 to requirements.txt."
                 )
 
             verdict, score, flags = _analyze_metadata(raw_meta)

@@ -1,13 +1,12 @@
 """
-Gap 4 — tools built on PyMuPDF, Pillow, OpenCV and imagehash:
+Gap 4 — tools built on pikepdf, pypdfium2, Pillow, OpenCV and imagehash:
 analyze_pdf_metadata, inspect_qr_code, correlate_documents.
 
 Fixtures are rendered at test time with the real libraries (tests/images.py),
-so these are the tests that should catch the pymupdf 2 / pillow 13 upgrades.
+so these are the tests that should catch pikepdf / pypdfium2 / pillow upgrades.
 """
 from __future__ import annotations
 
-import pymupdf
 import pytest
 
 from tests import images as I
@@ -27,18 +26,7 @@ CONSISTENT = {
 
 
 def _pdf(meta: dict, xmp: str | None = None, javascript: bool = False) -> bytes:
-    doc = pymupdf.open()
-    doc.new_page().insert_text((72, 72), "INVOICE 0001", fontsize=14)
-    doc.set_metadata(meta)
-    if xmp:
-        doc.set_xml_metadata(xmp)
-    if javascript:
-        xref = doc.get_new_xref()
-        doc.update_object(xref, "<</S/JavaScript/JS(app.alert(1))>>")
-        doc.xref_set_key(doc.pdf_catalog(), "OpenAction", f"{xref} 0 R")
-    data = doc.tobytes()
-    doc.close()
-    return data
+    return I.make_pdf("INVOICE 0001", info=meta, xmp=xmp, javascript=javascript)
 
 
 def _xmp(create_date: str) -> str:

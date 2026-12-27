@@ -2,7 +2,7 @@
 Shared pytest setup for the real-library regression suite (tests/).
 
 These tests run in their own process (pytest), separate from
-scripts/regression_test.py, which stubs PIL/fitz/cv2/pyhanko/... with
+scripts/regression_test.py, which stubs PIL/pypdfium2/pikepdf/cv2/pyhanko/... with
 MagicMock at import time. Here every library is the real one; the guard
 below fails loudly if a stub ever leaks in.
 
@@ -29,7 +29,7 @@ Path(os.environ["FAKESPOTTER_TMP"]).mkdir(parents=True, exist_ok=True)
 
 from tests.offline_http import offline_http  # noqa: E402
 
-_REAL_LIBS = ("PIL", "fitz", "pymupdf", "cv2", "pyhanko", "imagehash")
+_REAL_LIBS = ("PIL", "pypdfium2", "pikepdf", "cv2", "pyhanko", "imagehash")
 
 
 def pytest_sessionstart(session):  # noqa: ARG001
@@ -47,7 +47,7 @@ def _real_libraries_loaded():
     """Import the heavy libraries for real and make sure none is a stub."""
     import importlib
 
-    for name in ("PIL.Image", "pymupdf", "cv2", "pyhanko", "imagehash", "numpy"):
+    for name in ("PIL.Image", "pypdfium2", "pikepdf", "cv2", "pyhanko", "imagehash", "numpy"):
         mod = importlib.import_module(name)
         assert not isinstance(mod, MagicMock), f"{name} is stubbed"
         assert isinstance(mod, types.ModuleType), f"{name} is not a real module"

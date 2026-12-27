@@ -18,8 +18,8 @@ What is real and what is replaced:
         pin down exact OCR noise (stray spaces, junk lines, O/0 confusions).
   * The "tesseract not installed" test hides the binary by pointing PATH at an
     empty directory, so it runs whether or not tesseract is installed.
-Nothing in conftest's real-library list (PIL, fitz, cv2, pyhanko, imagehash)
-is stubbed.
+Nothing in conftest's real-library list (PIL, pypdfium2, pikepdf, cv2, pyhanko,
+imagehash) is stubbed.
 """
 from __future__ import annotations
 

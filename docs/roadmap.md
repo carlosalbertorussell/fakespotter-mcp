@@ -394,9 +394,21 @@ Hecho con dos agentes en paralelo (worktrees separados), integrado sobre `main` 
 
 ---
 
+## Licencias: PyMuPDF reemplazado (2026-12)
+
+Aikido marcó PyMuPDF como problema de licencia crítico: es AGPL-3.0 (o licencia comercial de Artifex) y arrastraba `pymupdf4llm` y `pymupdf_layout`, sin licencia declarada. Se reemplazó por **pypdfium2** (BSD-3-Clause/Apache-2.0) para rasterizar páginas y **pikepdf** (MPL-2.0, qpdf) para la estructura del PDF; el código compartido está en `src/utils/pdf_io.py`.
+
+- `analyze_pdf_metadata` conserva el significado de cada campo que daba PyMuPDF: cantidad de revisiones (cadena `startxref`/`/Prev`, descontando la linealización), `xref_count`, cifrado (solo con contraseña de usuario), permisos (`/P` crudo), decodificación de cadenas Info y XMP, y la detección de JavaScript.
+- Chequeo diferencial antes del cambio: código viejo y nuevo sobre 290 PDFs (6.986 campos) y 1.160 salidas de tools vía MCP. Veredicto y score idénticos salvo dos correcciones: el XMP en claro de un PDF con `/EncryptMetadata false` ahora se lee (antes MuPDF lo descifraba como basura) y los JPEG CMYK embebidos ya no se decodifican en negro en `correlate_documents` (antes coincidían con cualquier asset en blanco al 100 %).
+- Diferencias sin efecto en veredicto o score: hashes de páginas rasterizadas a 1–2 bits (umbral 10), orden de las imágenes de una página y texto del error para bytes que no son PDF. Con dos QR en una página, OpenCV puede devolverlos en otro orden y `inspect_qr_code` compara solo el primero; esa dependencia del orden ya existía.
+- 393 tests (desde 365); onnxruntime sale de las dependencias.
+
+---
+
 ## Pendiente
 
-- **Python 3.15** (#88, abierto a propósito): bloqueado porque onnxruntime (vía pymupdf 2.x) no tiene wheels cp315, y scikit-image (vía passporteye) tampoco, ni compila en la imagen slim. Un chequeo semanal en PyPI avisa cuando estén disponibles.
+- **Python 3.15** (#88, abierto a propósito): bloqueado porque scikit-image (vía passporteye) no tiene wheels cp315 estables ni compila en la imagen slim. onnxruntime ya no bloquea: venía con pymupdf. Un chequeo semanal en PyPI avisa cuando estén disponibles.
+- **`inspect_qr_code` con varios QR en una página**: comparar `expected_data` contra todos los códigos decodificados, no solo el primero.
 - **Medir URL reputation** con `python scripts/eval_deterministic.py` desde un host con acceso directo a internet.
 - **Límites conocidos** (documentados):
   - Firmas: sin validación ETSI completa de firmas pasadas con sellos anidados, sin CRLs delta/indirectas en el escaneo de revocación. Un certificado revocado después de su sello da `SIGNATURE_INVALID` (más estricto que ETSI EN 319 102-1; decisión pendiente de revisar).
