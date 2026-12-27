@@ -13,7 +13,11 @@ uvicorn>=0.58.0,<1
 # Dependencia directa: la importan los 6 modulos de src/tools/.
 # Hoy funciona solo porque `mcp` la arrastra; si eso cambia, rompe sin aviso.
 pydantic>=2.14.4,<3
-pymupdf>=2.3,<3
+# PDF: pikepdf (MPL-2.0) lee la estructura (Info, XMP, objetos, cifrado,
+# imagenes embebidas); pypdfium2 (Apache-2.0/BSD-3) rasteriza paginas.
+# Reemplazan a PyMuPDF (AGPL-3.0). Ver src/utils/pdf_io.py.
+pypdfium2>=5.16.1,<6
+pikepdf>=10.19.0,<11
 pyhanko>=0.38.2,<1
 cryptography>=51.0.1,<52
 passporteye>=2.3.1,<3

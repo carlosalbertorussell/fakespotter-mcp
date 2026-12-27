@@ -8,11 +8,11 @@ points to the expected account number, URL, or payment data.
 
 Supported input formats:
   Images: JPEG, PNG, WebP, BMP, TIFF
-  Documents: PDF (all pages rasterized at 150 DPI via PyMuPDF)
+  Documents: PDF (up to 10 pages rasterized at 150 DPI via pypdfium2)
 
 Dependencies:
   opencv-python-headless (already in requirements)
-  pymupdf>=2.1,<3 (added in S11)
+  pypdfium2 (PDF rasterization; replaced PyMuPDF, AGPL-3.0)
 """
 from __future__ import annotations
 
@@ -101,22 +101,14 @@ def _decode_from_image_bytes(img_bytes: bytes) -> list[str]:
 
 def _decode_from_pdf(pdf_bytes: bytes, max_pages: int = 10) -> list[tuple[int, str]]:
     """Rasterize each PDF page and scan for QR codes. Returns [(page, data), ...]."""
-    import pymupdf
+    from utils.pdf_io import render_pages_jpeg
 
     results: list[tuple[int, str]] = []
-    doc = pymupdf.open(stream=pdf_bytes, filetype="pdf")
-
-    for page_num in range(min(len(doc), max_pages)):
-        page = doc[page_num]
-        # 150 DPI — enough for QR detection without excessive memory
-        mat = pymupdf.Matrix(150 / 72, 150 / 72)
-        pix = page.get_pixmap(matrix=mat, colorspace=pymupdf.csRGB)
-        img_bytes = pix.tobytes("jpeg")
+    # 150 DPI — enough for QR detection without excessive memory
+    for page_num, img_bytes in enumerate(render_pages_jpeg(pdf_bytes, 150, max_pages)):
         decoded = _decode_from_image_bytes(img_bytes)
         for d in decoded:
             results.append((page_num + 1, d))
-
-    doc.close()
     return results
 
 
@@ -222,8 +214,8 @@ def register_inspect_qr_code(mcp: MCPServer) -> None:
                     flags.append(f"PDF scanned ({len(set(p for p,_ in raw_results))} pages with QR)")
                 except ImportError:
                     return (
-                        "[FakeSpotter Error] PyMuPDF not installed. "
-                        "Add pymupdf>=2.1,<3 to requirements.txt."
+                        "[FakeSpotter Error] pypdfium2 not installed. "
+                        "Add pypdfium2>=5.16.1,<6 to requirements.txt."
                     )
             else:
                 decoded = _decode_from_image_bytes(file_bytes)

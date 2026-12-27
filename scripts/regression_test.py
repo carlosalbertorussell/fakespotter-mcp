@@ -36,7 +36,7 @@ Path(os.environ["FAKESPOTTER_TMP"]).mkdir(parents=True, exist_ok=True)
 
 # Stub out heavy optional deps that aren't installed in the test environment
 for _mod in ("yt_dlp", "cv2", "PIL", "PIL.Image", "imagehash",
-             "pymupdf", "fitz", "pyhanko", "c2pa", "passporteye"):
+             "pypdfium2", "pikepdf", "pyhanko", "c2pa", "passporteye"):
     if _mod not in sys.modules:
         sys.modules[_mod] = MagicMock()
 

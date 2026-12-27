@@ -56,11 +56,13 @@ jobs:
         run: python -m pytest -ra
 
   # Python 3.15 canary: manual runs only (Actions → CI → Run workflow).
-  # Today `pip install` fails on 3.15 because pymupdf>=2 depends on onnxruntime,
-  # which has no cp315 wheels yet; scikit-image (via passporteye) has none
-  # either. On every PR this job could only show a red check, so it doesn't run
-  # there. Once 3.15 installs and passes, move "3.15" into `arranque`'s matrix
-  # (and see Dependabot #88 for the Docker base image).
+  # Today `pip install` fails on 3.15 because scikit-image (required by
+  # passporteye) has no stable release with cp315 wheels yet (only a 0.27.0
+  # release candidate). PyMuPDF, whose onnxruntime dependency had no cp315
+  # wheels either, was replaced by pypdfium2 (py3-none wheels) and pikepdf
+  # (abi3 wheels). On every PR this job could only show a red check, so it
+  # doesn't run there. Once 3.15 installs and passes, move "3.15" into
+  # `arranque`'s matrix (and see Dependabot #88 for the Docker base image).
   py315:
     name: install + arranque + inventario de tools (3.15, experimental)
     if: github.event_name == 'workflow_dispatch'
