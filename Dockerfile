@@ -10,10 +10,14 @@ ENV PORT=8000
 ENV FAKESPOTTER_TMP=/tmp/fakespotter
 
 # Instalar solo lo estrictamente necesario
+# tesseract-ocr (+ datos de inglés, explícitos aunque ya es dependencia) es el
+# OCR que passporteye usa en validate_mrz con image_url.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     libgl1 \
     libglib2.0-0 \
+    tesseract-ocr \
+    tesseract-ocr-eng \
     && rm -rf /var/lib/apt/lists/*
 
 # Crear usuario con UID definido (seguridad estándar en k8s/entornos cloud)

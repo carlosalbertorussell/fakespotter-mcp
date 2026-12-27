@@ -33,6 +33,11 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
+      - name: Instalar tesseract (OCR real de validate_mrz) y fuente de los tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-eng fonts-liberation
+          tesseract --version
       - name: Instalar dependencias
         run: |
           python -m pip install --upgrade pip
@@ -45,6 +50,9 @@ jobs:
       - name: Regression tests (neural wiring + statistical fallback)
         run: python scripts/regression_test.py
       - name: Real-library tool tests (pytest, offline, separate process)
+        # Real-OCR MRZ tests fail instead of skipping if tesseract is missing.
+        env:
+          FAKESPOTTER_REQUIRE_OCR: "1"
         run: python -m pytest -ra
 
   # Python 3.15 canary: manual runs only (Actions → CI → Run workflow).
@@ -124,6 +132,11 @@ jobs:
           print(f"{len(tools)} tools listed by the container")
           assert len(tools) == 29, sorted(t["name"] for t in tools)
           PY
+      - name: Tesseract works inside the container
+        # validate_mrz image mode shells out to tesseract as the app user.
+        run: |
+          docker exec fakespotter tesseract --version
+          docker exec fakespotter tesseract --list-langs | grep -qx eng
       - name: Container logs
         if: always()
         run: docker logs fakespotter || true

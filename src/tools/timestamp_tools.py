@@ -19,7 +19,11 @@ Input modes:
 
 What is verified:
   - TSA certificate chain of trust
-  - TSA certificate validity (not expired at signing time)
+  - TSA certificate validity: at the current time, or, for a token in a PDF
+    whose later document timestamp is trusted, at that timestamp's time
+    with the DSS revocation data (long-term validation)
+  - TSA certificate revocation (embedded DSS/VRI or token CRLs, or fetched),
+    revocation_mode soft-fail / hard-fail; a revoked TSA chain is never valid
   - Timestamp token integrity (tamper detection)
   - Message Imprint: the hash algorithm and document digest covered
   - TSA policy OID
@@ -27,10 +31,13 @@ What is verified:
 
 Verdicts:
   TIMESTAMP_VALID     — token intact, TSA trusted, certificate valid
-  TIMESTAMP_INVALID   — token tampered, TSA signature/chain invalid, or the
-                        token does not cover the given document_hash
+  TIMESTAMP_INVALID   — token tampered, TSA signature/chain invalid or
+                        revoked, the token does not cover the given
+                        document_hash, or (revocation_mode=hard-fail) the
+                        TSA chain's revocation status is unknown
   TIMESTAMP_EXPIRED   — token intact and chain valid, but the TSA certificate
-                        has expired (the flags say whether before or after
+                        has expired and no later document timestamp proves
+                        it was valid (the flags say whether before or after
                         the stamping time)
   NO_TIMESTAMP_FOUND  — no embedded timestamp in the document
 
@@ -49,6 +56,12 @@ from pydantic import BaseModel, Field, ConfigDict
 
 from utils.i18n import i18n
 from utils.reporter import ForensicReporter
+from utils.pki_validation import (
+    REVOCATION_MODE_DESCRIPTION,
+    RevocationMode,
+    fetch_client,
+    httpx_fetchers,
+)
 from utils.trust_roots import (
     MAX_TRUST_ROOTS,
     MAX_TRUST_ROOTS_PEM_CHARS,
@@ -75,6 +88,15 @@ def _empty_result(source: str) -> dict:
         "message_imprint_hex": "",
         "policy_oid":     "",
         "serial_number":  "",
+        # Long-term validation and revocation of the TSA certificate chain
+        "ltv_validated":  False,   # validated at a later document timestamp with embedded revocation data
+        "validation_time": "",     # time at which the TSA chain was found valid
+        "proof_of_existence": "",  # the later document timestamp, when validation_time is in the past
+        "valid_at_later_timestamp": False,  # not valid now, valid at the later document timestamp
+        "revocation_status": "unknown",   # good | revoked | unknown
+        "revocation_source": "none",      # embedded | fetched | embedded+fetched | none
+        "revoked":        None,
+        "revocation_required_unmet": False,
         "error":          "",
     }
 
@@ -102,7 +124,9 @@ def _tsa_signing_cert(signed_data):
 
 
 async def _verify_tst(signed_data, source: str, expected_imprint=None,
-                      trust_roots: list | None = None) -> dict:
+                      trust_roots: list | None = None, *,
+                      revocation_mode: str = "soft-fail", fetchers=None,
+                      material=None, later_poe: tuple | None = None) -> dict:
     """
     Verify the SignedData of an RFC 3161 TimeStampToken with pyHanko.
 
@@ -114,12 +138,30 @@ async def _verify_tst(signed_data, source: str, expected_imprint=None,
 
     ``trust_roots`` (asn1crypto certificates) replace the host trust store
     as the anchors of the TSA chain; ``None`` keeps the host trust store.
+
+    ``material`` (utils.pki_validation.ValidationMaterial): certificates and
+    revocation data embedded in the PDF (DSS/VRI); the token's own SignedData
+    is searched as well. ``fetchers`` allow downloading CRLs / OCSP. With
+    ``revocation_mode`` "hard-fail" the revocation status of the TSA chain
+    must be established for the token to be valid; a revoked TSA chain is
+    never valid.
+
+    ``later_poe`` is ``(datetime, label)`` of the earliest trusted document
+    timestamp in a later revision of the PDF: it proves the token existed
+    then, so a TSA certificate that has expired since is validated at that
+    time, with the embedded revocation data (long-term validation).
     """
     from pyhanko.sign.ades.report import AdESIndeterminate
     from pyhanko.sign.validation.generic_cms import validate_tst_signed_data
-    from pyhanko_certvalidator.context import ValidationContext
+
+    from utils.pki_validation import (
+        ValidationMaterial, cms_validation_material, fetched_material, find_revocation,
+        make_context, revocation_source, revoked_indications,
+    )
 
     result = _empty_result(source)
+    hard_fail = revocation_mode == "hard-fail"
+    revoked_indics = revoked_indications()
 
     try:
         tst_info = signed_data["encap_content_info"]["content"].parsed
@@ -136,6 +178,7 @@ async def _verify_tst(signed_data, source: str, expected_imprint=None,
         result["hash_algorithm"] = msg_imprint["hash_algorithm"]["algorithm"].native
         token_imprint = msg_imprint["hashed_message"].native
         result["message_imprint_hex"] = token_imprint.hex()
+        imprint = expected_imprint or (lambda _algo: token_imprint)
 
         # TSA identity (the certificate that signed the token)
         tsa_cert = _tsa_signing_cert(signed_data)
@@ -143,26 +186,97 @@ async def _verify_tst(signed_data, source: str, expected_imprint=None,
             result["tsa_name"] = tsa_cert.subject.human_friendly
             result["tsa_cert_valid_until"] = tsa_cert.not_valid_after.isoformat()
 
-        # Validate signature, imprint and TSA chain of trust
-        if trust_roots is not None:
-            vc = ValidationContext(trust_roots=trust_roots, allow_fetching=True)
-        else:
-            vc = ValidationContext(allow_fetching=True)
-        status = await validate_tst_signed_data(
-            signed_data, vc, expected_imprint or (lambda _algo: token_imprint),
-        )
+        embedded = (material or ValidationMaterial()) + cms_validation_material(signed_data)
+
+        def context(**kwargs):
+            return make_context(trust_roots, embedded, fetchers=fetchers, **kwargs)
+
+        # Validate signature, imprint and TSA chain of trust (current time)
+        status = await validate_tst_signed_data(signed_data, context(), imprint)
         intact = bool(status.get("intact"))
         valid  = bool(status.get("valid"))
         problem = status.get("trust_problem_indic")
-        trusted = intact and valid and problem is None and status.get("validation_path") is not None
+        path = status.get("validation_path")
+        trusted_now = intact and valid and problem is None and path is not None
         result["intact"] = intact
-        result["valid"]  = trusted
+        revoked = problem in revoked_indics
+        established = valid_past = False
+
+        # Revocation status required (current time)
+        # (embedded data first: certvalidator does not fall back to it when
+        # a fetch fails; then with fetching)
+        if trusted_now:
+            result["validation_time"] = datetime.now(timezone.utc).isoformat()
+            strict_contexts = [make_context(trust_roots, embedded, strict=True)] \
+                if embedded.has_revinfo else []
+            if fetchers is not None:
+                strict_contexts.append(context(strict=True))
+            for strict_vc in strict_contexts:
+                strict = await validate_tst_signed_data(signed_data, strict_vc, imprint)
+                revoked = revoked or strict.get("trust_problem_indic") in revoked_indics
+                if strict.get("trust_problem_indic") is None and strict.get("validation_path"):
+                    established = True
+                    path = strict["validation_path"]
+                if established or revoked:
+                    break
+
+        # Long-term validation at a later document timestamp: only for a
+        # token issued while its TSA certificate was valid.
+        issued_in_validity = (
+            tsa_cert is not None and isinstance(gen_time, datetime)
+            and tsa_cert.not_valid_before <= gen_time <= tsa_cert.not_valid_after)
+        if (intact and valid and not established and not revoked
+                and later_poe is not None and issued_in_validity):
+            moment, _label = later_poe
+            attempts = [True] if (hard_fail or trusted_now) else [True, False]
+            for strict_rev in attempts:
+                if strict_rev and not embedded.has_revinfo:
+                    continue
+                pit = await validate_tst_signed_data(
+                    signed_data, context(moment=moment, strict=strict_rev), imprint)
+                pit_problem = pit.get("trust_problem_indic")
+                revoked = revoked or pit_problem in revoked_indics
+                if pit_problem is None and pit.get("validation_path"):
+                    path = pit["validation_path"]
+                    established = established or strict_rev
+                    valid_past = not trusted_now
+                    result["ltv_validated"] = strict_rev
+                    result["validation_time"] = moment.isoformat()
+                    result["proof_of_existence"] = _label
+                    break
+                if revoked:
+                    break
+
+        # Revocation of any certificate of the TSA chain, at any time
+        hit = find_revocation(path, embedded + fetched_material(fetchers))
+        if hit is None and revoked:
+            hit = {"subject": result["tsa_name"][:120] or "a certificate of the TSA chain",
+                   "revoked_at": "", "source": "certificate validation"}
+        if hit is not None:
+            result["revoked"] = hit
+            result["revocation_status"] = "revoked"
+        elif established:
+            result["revocation_status"] = "good"
+        if hit is not None or established:
+            result["revocation_source"] = revocation_source(
+                path, embedded, fetched_material(fetchers))
+        unmet = hard_fail and (trusted_now or valid_past) and not established and hit is None
+        result["revocation_required_unmet"] = unmet
+        result["valid"] = (trusted_now or valid_past) and hit is None and not unmet
+        result["valid_at_later_timestamp"] = valid_past and result["valid"]
 
         if not intact:
             result["error"] = "Timestamp token integrity check failed — token may be tampered"
         elif not valid:
             result["error"] = "Timestamp token signature is invalid"
-        elif not trusted:
+        elif hit is not None:
+            at = f" on {hit['revoked_at']}" if hit.get("revoked_at") else ""
+            result["error"] = f"TSA certificate chain REVOKED — {hit['subject']}{at} (per {hit['source']})"
+        elif unmet:
+            result["error"] = ("Revocation status of the TSA certificate chain could not be "
+                               "established (no embedded or fetchable CRL/OCSP; "
+                               "revocation_mode=hard-fail)")
+        elif not result["valid"]:
             not_after = tsa_cert.not_valid_after if tsa_cert is not None else None
             if (
                 problem in (AdESIndeterminate.OUT_OF_BOUNDS_NO_POE,
@@ -187,7 +301,8 @@ async def _verify_tst(signed_data, source: str, expected_imprint=None,
     return result
 
 
-async def _verify_tsr_bytes(tsr_bytes: bytes, trust_roots: list | None = None) -> dict:
+async def _verify_tsr_bytes(tsr_bytes: bytes, trust_roots: list | None = None, *,
+                            revocation_mode: str = "soft-fail", fetchers=None) -> dict:
     """
     Verify an RFC 3161 TimeStampResp (.tsr) using pyhanko.
     Returns a dict with validity, time, TSA info, and any errors.
@@ -216,48 +331,76 @@ async def _verify_tsr_bytes(tsr_bytes: bytes, trust_roots: list | None = None) -
         detail = " ".join((str(exc) or type(exc).__name__).split())[:200]
         return _fail(f"Not a valid RFC 3161 TimeStampResp: {detail}")
 
-    return await _verify_tst(signed_data, "tsr", trust_roots=trust_roots)
+    return await _verify_tst(signed_data, "tsr", trust_roots=trust_roots,
+                             revocation_mode=revocation_mode, fetchers=fetchers)
 
 
-def _extract_timestamps_from_pdf(pdf_bytes: bytes) -> list[tuple[str, object, object]]:
+def _extract_timestamps_from_pdf(pdf_bytes: bytes) -> tuple[list[tuple], object]:
     """
     Extract RFC 3161 timestamp tokens embedded in a PDF.
 
-    Returns ``(source, SignedData, expected_imprint)`` tuples for:
+    Returns ``(tokens, material)``: ``(source, SignedData, expected_imprint,
+    revision, is_document_timestamp)`` tuples for
       - signature timestamps (unsigned attribute signatureTimeStampToken),
         which must cover the digest of the signature value;
       - content timestamps (signed attribute content-time-stamp), which must
         cover the signed byte range;
       - document timestamps (/DocTimeStamp, ETSI.RFC3161), whose SignedData
-        is itself the token and must cover the signed byte range.
+        is itself the token and must cover the signed byte range;
+    and the validation material of the PDF's DSS (utils.pki_validation).
     """
     from pyhanko.pdf_utils.reader import PdfFileReader
     from pyhanko.sign.general import find_cms_attribute_iter
     from pyhanko.sign.validation.generic_cms import message_imprint_checker
 
-    found: list[tuple[str, object, object]] = []
+    from utils.pki_validation import pdf_validation_material
+
+    found: list[tuple] = []
     doc = PdfFileReader(io.BytesIO(pdf_bytes))
 
     for sig in doc.embedded_signatures:
         name = sig.field_name or "signature"
         try:
+            revision = sig.signed_revision
             if sig.sig_object_type == "/DocTimeStamp":
-                found.append((f"document timestamp '{name}'", sig.signed_data, sig.compute_digest))
+                found.append((f"document timestamp '{name}'", sig.signed_data,
+                              sig.compute_digest, revision, True))
                 continue
             signer_info = sig.signer_info
             for token in find_cms_attribute_iter(signer_info["unsigned_attrs"],
                                                  "signature_time_stamp_token"):
                 found.append((f"signature timestamp of '{name}'", token["content"],
-                              message_imprint_checker(signer_info)))
+                              message_imprint_checker(signer_info), revision, False))
             for token in find_cms_attribute_iter(signer_info["signed_attrs"],
                                                  "content_time_stamp"):
                 found.append((f"content timestamp of '{name}'", token["content"],
-                              sig.compute_digest))
+                              sig.compute_digest, revision, False))
         except Exception:
             # Malformed or absent attributes: nothing to extract for this field.
             pass
 
-    return found
+    return found, pdf_validation_material(doc)
+
+
+async def _verify_pdf_tokens(tokens: list[tuple], material, trust_roots, *,
+                             revocation_mode: str, fetchers) -> list[dict]:
+    """Verify PDF tokens, latest revision first, so that each valid document
+    timestamp can serve as proof of existence for the tokens of earlier
+    revisions. Results are returned in the order of ``tokens``."""
+    order = sorted(range(len(tokens)), key=lambda i: tokens[i][3], reverse=True)
+    results: dict[int, dict] = {}
+    poes: list[tuple] = []   # (revision, datetime, label) of valid document timestamps
+    for i in order:
+        source, signed_data, imprint, revision, is_doc_ts = tokens[i]
+        later = [(t, label) for rev, t, label in poes if rev > revision]
+        later_poe = min(later, key=lambda p: p[0]) if later else None
+        r = await _verify_tst(signed_data, source, imprint, trust_roots,
+                              revocation_mode=revocation_mode, fetchers=fetchers,
+                              material=material, later_poe=later_poe)
+        if is_doc_ts and r["valid"] and r["trusted_time"]:
+            poes.append((revision, datetime.fromisoformat(r["trusted_time"]), source))
+        results[i] = r
+    return [results[i] for i in range(len(tokens))]
 
 
 # ---------------------------------------------------------------------------
@@ -306,6 +449,8 @@ class VerifyRFC3161TimestampInput(BaseModel):
             "Empty: host trust store."
         ),
     )
+    revocation_mode: RevocationMode = Field(
+        "soft-fail", description=REVOCATION_MODE_DESCRIPTION)
     lang:        Literal["en", "es"] = Field("en")
     report_mode: Literal["quick", "full"] = Field("quick")
 
@@ -340,6 +485,18 @@ def register_verify_rfc3161_timestamp(mcp: MCPServer) -> None:
           - Optional: whether the token covers a specific document hash
           - Optional trust_roots_pem: PEM bundle of trust roots that replaces
             the host trust store for the TSA chain
+          - TSA revocation: CRLs / OCSP responses embedded in the PDF's DSS
+            (VRI included) or in the token, then fetched from the
+            certificates' URLs. revocation_mode "soft-fail" (default) accepts
+            a TSA chain whose status cannot be established; "hard-fail" gives
+            TIMESTAMP_INVALID. A revoked TSA chain is TIMESTAMP_INVALID in
+            both modes.
+          - Long-term validation: a PDF token whose TSA certificate has
+            expired is validated at the time of a later trusted document
+            timestamp of the same PDF (with the DSS revocation data), so it
+            is not TIMESTAMP_EXPIRED; a standalone .tsr has no such proof
+          - Each token reports ltv_validated, validation_time,
+            revocation_status and revocation_source
 
         Input modes (provide one):
           pdf_url:   signed PDF — timestamps extracted automatically
@@ -348,8 +505,9 @@ def register_verify_rfc3161_timestamp(mcp: MCPServer) -> None:
 
         Verdicts:
           TIMESTAMP_VALID     — token intact, TSA trusted
-          TIMESTAMP_INVALID   — tampered token, invalid TSA chain, or token
-                                does not cover document_hash
+          TIMESTAMP_INVALID   — tampered token, invalid or revoked TSA chain,
+                                token does not cover document_hash, or
+                                (hard-fail) TSA revocation status unknown
           TIMESTAMP_EXPIRED   — TSA certificate has expired (at or after
                                 stamping time; see flags)
           NO_TIMESTAMP_FOUND  — no embedded timestamp in the document
@@ -370,7 +528,8 @@ def register_verify_rfc3161_timestamp(mcp: MCPServer) -> None:
 
         flags:  list[str] = []
         tsr_inputs: list[bytes] = []
-        pdf_tokens: list[tuple[str, object, object]] = []
+        pdf_tokens: list[tuple] = []
+        pdf_material = None
 
         async with httpx.AsyncClient(
             follow_redirects=True, timeout=30,
@@ -396,7 +555,7 @@ def register_verify_rfc3161_timestamp(mcp: MCPServer) -> None:
                 pdf_bytes = resp.content
                 if pdf_bytes[:4] != b"%PDF":
                     return "[FakeSpotter Error] File is not a PDF"
-                pdf_tokens = _extract_timestamps_from_pdf(pdf_bytes)
+                pdf_tokens, pdf_material = _extract_timestamps_from_pdf(pdf_bytes)
                 flags.append(f"Input: PDF ({len(pdf_bytes)} bytes, {len(pdf_tokens)} timestamp(s) found)")
             else:
                 return "[FakeSpotter Error] Provide pdf_url, tsr_url, or tsr_hex."
@@ -411,9 +570,16 @@ def register_verify_rfc3161_timestamp(mcp: MCPServer) -> None:
                 "timestamps_found": 0, "forensic_flags": flags,
             }
         else:
-            results = [await _verify_tsr_bytes(tsr, trust_roots) for tsr in tsr_inputs]
-            for source, signed_data, imprint in pdf_tokens:
-                results.append(await _verify_tst(signed_data, source, imprint, trust_roots))
+            # CRL / OCSP / issuer certificates are fetched through httpx.
+            async with fetch_client("FakeSpotter/1.0 rfc3161-verifier") as fetch:
+                fetchers = httpx_fetchers(fetch)
+                results = [await _verify_tsr_bytes(tsr, trust_roots,
+                                                   revocation_mode=params.revocation_mode,
+                                                   fetchers=fetchers)
+                           for tsr in tsr_inputs]
+                results += await _verify_pdf_tokens(
+                    pdf_tokens, pdf_material, trust_roots,
+                    revocation_mode=params.revocation_mode, fetchers=fetchers)
 
             hash_mismatch = False
             for i, r in enumerate(results, 1):
@@ -428,6 +594,18 @@ def register_verify_rfc3161_timestamp(mcp: MCPServer) -> None:
                     flags.append(f"{label}: algorithm = {r['hash_algorithm']}")
                 if r["error"]:
                     flags.append(f"⚠ {label}: {r['error']}")
+                if r["valid_at_later_timestamp"]:
+                    flags.append(
+                        f"{label}: TSA certificate chain no longer valid at the current time "
+                        f"(certificate valid until {r['tsa_cert_valid_until']}), but valid at the "
+                        f"later trusted {r['proof_of_existence']} {r['validation_time']} "
+                        "(point-in-time validation)")
+                if r["intact"]:
+                    flags.append(
+                        f"{label}: ltv_validated={str(r['ltv_validated']).lower()}, "
+                        f"validation_time={r['validation_time'] or 'none'}, "
+                        f"revocation_status={r['revocation_status']}, "
+                        f"revocation_source={r['revocation_source']}")
                 # Document hash verification (document_hash is SHA-256)
                 if params.document_hash and r["message_imprint_hex"]:
                     expected = params.document_hash.lower().strip()
@@ -442,6 +620,7 @@ def register_verify_rfc3161_timestamp(mcp: MCPServer) -> None:
                         hash_mismatch = True
                         flags.append(f"⚠ {label}: document hash MISMATCH — token covers different document")
 
+            flags.append(f"Revocation mode: {params.revocation_mode}")
             if trust_roots is not None:
                 flags.append(describe_trust_roots(trust_roots))
 
@@ -460,6 +639,7 @@ def register_verify_rfc3161_timestamp(mcp: MCPServer) -> None:
                 "trust_score":      trust,
                 "timestamps_found": token_count,
                 "timestamp_results": results,
+                "revocation_mode":  params.revocation_mode,
                 "forensic_flags":   flags,
             }
 

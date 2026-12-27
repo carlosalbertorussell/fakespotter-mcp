@@ -373,10 +373,31 @@ Hecho con dos agentes en paralelo (worktrees separados), integrado y verificado 
 
 ---
 
+## Arco S28: LTV, revocación y MRZ con OCR real (2026-12)
+
+Hecho con dos agentes en paralelo (worktrees separados), integrado sobre `main` con las dependencias de Dependabot de diciembre (#109, #112, #113, #115, #117, #118) y verificado en conjunto: 365 tests (desde 281), `ci_check.py`, regresión y docs sync.
+
+### Firmas (`verify_digital_signature`, `verify_rfc3161_timestamp`)
+
+- `verify_digital_signature` usa los datos LTV embebidos en el PDF (DSS con entradas VRI, atributo de revocación de Adobe, CRLs del CMS). Si la cadena ya no valida hoy (firmante o intermedio vencido, CRL vieja), se valida a la hora más temprana probada por un sello de firma o un sello de documento posterior confiable, con esa revocación embebida (`ltv_validated`, `validation_time`, `revocation_source`). Los sellos de documento se listan aparte: antes se validaban como firmas y todo PDF PAdES-LTA daba `SIGNATURE_INVALID`; un intermedio vencido también daba `SIGNATURE_INVALID`.
+- Nuevo parámetro `revocation_mode` (`soft-fail` por defecto, `hard-fail`) en ambas tools: en hard-fail, una cadena sin estado de revocación establecido no da veredicto válido. Un certificado revocado nunca da válido en ningún modo: antes, un firmante revocado sin URL de CRL/OCSP salía `SIGNATURE_VALID`, igual que uno revocado después de su sello en la validación en un punto del tiempo.
+- `verify_rfc3161_timestamp`: un sello de un PDF cuya TSA venció se valida a la hora de un sello de documento posterior confiable, con los datos del DSS (`TIMESTAMP_VALID` en lugar de `TIMESTAMP_EXPIRED`); un `.tsr` suelto sigue dando `TIMESTAMP_EXPIRED`. Una TSA revocada da `TIMESTAMP_INVALID`.
+- Las descargas de CRL, OCSP y certificados pasan por httpx (antes aiohttp de pyhanko-certvalidator): solo http/https, máx. 64 pedidos por llamada, 10 MiB por respuesta y 5 redirecciones, con el esquema de cada redirección verificado. Las URLs vienen de certificados dentro de PDFs no confiables.
+
+### MRZ (`validate_mrz`)
+
+- Cédulas francesas anteriores a 2021 (`IDFRA`, 2×36, formato nacional): se validan como `FRA_ID_CARD` con tres dígitos 7-3-1: número de tarjeta (posiciones 1–12 de la línea 2), fecha de nacimiento (28–33) y uno global sobre toda la línea 1 más las posiciones 1–35 de la línea 2. Antes salían como `MRZ_FORMAT_INVALID`. El resto del enrutado 2×36 (TD2, MRV-B) no cambia.
+- `tesseract-ocr` (con datos `eng`) se instala en la imagen Docker y en el job `arranque` de CI; el job `docker` comprueba que `tesseract` funciona dentro del contenedor.
+- Tests con OCR real: especímenes TD3, TD1, TD2 e `IDFRA` renderizados con PIL (Liberation Mono) pasan por passporteye y tesseract reales, válidos y con fecha alterada (200/200 en 25 corridas). En CI, `FAKESPOTTER_REQUIRE_OCR=1` hace que fallen en vez de saltarse si falta tesseract.
+
+**Estado al cierre de S28:** 29 tools · 365 tests con librerías reales
+
+---
+
 ## Pendiente
 
 - **Python 3.15** (#88, abierto a propósito): bloqueado porque onnxruntime (vía pymupdf 2.x) no tiene wheels cp315, y scikit-image (vía passporteye) tampoco, ni compila en la imagen slim. Un chequeo semanal en PyPI avisa cuando estén disponibles.
 - **Medir URL reputation** con `python scripts/eval_deterministic.py` desde un host con acceso directo a internet.
 - **Límites conocidos** (documentados):
-  - Firmas: sin LTV completo (DSS/VRI, sellos de archivo) y revocación soft-fail; un certificado de TSA vencido sigue dando `TIMESTAMP_EXPIRED`.
-  - MRZ: el modo imagen requiere el binario `tesseract` (no se instala en la imagen); las cédulas francesas `IDFRA` no se soportan.
+  - Firmas: sin validación ETSI completa de firmas pasadas con sellos anidados, sin CRLs delta/indirectas en el escaneo de revocación. Un certificado revocado después de su sello da `SIGNATURE_INVALID` (más estricto que ETSI EN 319 102-1; decisión pendiente de revisar).
+  - MRZ: el modo imagen depende de la calidad del escaneo (un error de OCR que la limpieza no corrige sale como fallo de checksum o formato).

@@ -293,3 +293,147 @@ def make_tsr(document: bytes, *, tsa: Identity | None = None,
     })
     resp = _timestamper(tsa, fixed_dt).request_tsa_response(req)
     return resp.dump()
+
+
+# ---------------------------------------------------------------------------
+# Long-term validation material: intermediate CAs, CRLs, OCSP responses,
+# DSS and document timestamps (S28)
+# ---------------------------------------------------------------------------
+
+def _crypto(identity: Identity):
+    """(cryptography certificate, private key) of an Identity."""
+    return (x509.load_der_x509_certificate(identity.cert.dump()),
+            serialization.load_der_private_key(identity.key.dump(), password=None))
+
+
+def issue(cn: str, issuer: Identity | None = None, *, ca: bool = False, eku=None,
+          valid_days: tuple[int, int] = (-1, 3650), crl_url: str | None = None,
+          ocsp_url: str | None = None) -> Identity:
+    """A fresh certificate for ``cn`` from ``issuer`` (default: the test root).
+
+    ``valid_days`` is (not before, not after) in days relative to now, e.g.
+    ``(-400, -30)`` for one that expired 30 days ago. ``crl_url`` /
+    ``ocsp_url`` add a CRL distribution point / an OCSP AIA entry.
+    """
+    issuer = issuer or test_pki().root
+    issuer_cert, issuer_key = _crypto(issuer)
+    now = dt.datetime.now(dt.timezone.utc)
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    cert = _issue(cn, key, issuer_cert.subject, issuer_key, ca=ca, eku=eku,
+                  not_before=now + dt.timedelta(days=valid_days[0]),
+                  not_after=now + dt.timedelta(days=valid_days[1]))
+    if crl_url or ocsp_url:
+        # Re-issue with the extra extensions (CertificateBuilder is immutable
+        # once signed, so rebuild from the same fields).
+        builder = (
+            x509.CertificateBuilder()
+            .subject_name(cert.subject).issuer_name(cert.issuer)
+            .public_key(key.public_key()).serial_number(cert.serial_number)
+            .not_valid_before(cert.not_valid_before_utc)
+            .not_valid_after(cert.not_valid_after_utc)
+        )
+        for ext in cert.extensions:
+            builder = builder.add_extension(ext.value, critical=ext.critical)
+        if crl_url:
+            builder = builder.add_extension(x509.CRLDistributionPoints([
+                x509.DistributionPoint([x509.UniformResourceIdentifier(crl_url)],
+                                       None, None, None)]), critical=False)
+        if ocsp_url:
+            builder = builder.add_extension(x509.AuthorityInformationAccess([
+                x509.AccessDescription(x509.oid.AuthorityInformationAccessOID.OCSP,
+                                       x509.UniformResourceIdentifier(ocsp_url))]),
+                critical=False)
+        cert = builder.sign(issuer_key, hashes.SHA256())
+    return _to_asn1(cert, key)
+
+
+def make_crl(issuer: Identity | None = None, revoked: tuple = (), *,
+             this_update: dt.datetime | None = None, next_update: dt.datetime | None = None):
+    """A CRL (asn1crypto CertificateList) signed by ``issuer`` (default: the test root).
+
+    ``revoked``: ``(Identity, revocation datetime)`` pairs.
+    """
+    from asn1crypto import crl as asn1_crl
+
+    issuer = issuer or test_pki().root
+    issuer_cert, issuer_key = _crypto(issuer)
+    now = dt.datetime.now(dt.timezone.utc)
+    builder = (
+        x509.CertificateRevocationListBuilder()
+        .issuer_name(issuer_cert.subject)
+        .last_update(this_update or now - dt.timedelta(hours=1))
+        .next_update(next_update or now + dt.timedelta(days=7))
+        .add_extension(x509.CRLNumber(1), critical=False)
+        .add_extension(x509.AuthorityKeyIdentifier.from_issuer_public_key(
+            issuer_key.public_key()), critical=False)
+    )
+    for identity, when in revoked:
+        builder = builder.add_revoked_certificate(
+            x509.RevokedCertificateBuilder()
+            .serial_number(identity.cert.serial_number).revocation_date(when).build())
+    der = builder.sign(issuer_key, hashes.SHA256()).public_bytes(serialization.Encoding.DER)
+    return asn1_crl.CertificateList.load(der)
+
+
+def make_ocsp(cert: Identity, issuer: Identity | None = None, *,
+              revoked_at: dt.datetime | None = None, this_update: dt.datetime | None = None):
+    """An OCSP response (asn1crypto) for ``cert``, signed directly by its issuer."""
+    from asn1crypto import ocsp as asn1_ocsp
+    from cryptography.x509 import ocsp
+
+    issuer = issuer or test_pki().root
+    issuer_cert, issuer_key = _crypto(issuer)
+    subject = x509.load_der_x509_certificate(cert.cert.dump())
+    now = dt.datetime.now(dt.timezone.utc)
+    this_update = this_update or now - dt.timedelta(hours=1)
+    status = ocsp.OCSPCertStatus.REVOKED if revoked_at else ocsp.OCSPCertStatus.GOOD
+    builder = ocsp.OCSPResponseBuilder().add_response(
+        cert=subject, issuer=issuer_cert, algorithm=hashes.SHA1(), cert_status=status,
+        this_update=this_update, next_update=this_update + dt.timedelta(days=7),
+        revocation_time=revoked_at, revocation_reason=None,
+    ).responder_id(ocsp.OCSPResponderEncoding.HASH, issuer_cert)
+    der = builder.sign(issuer_key, hashes.SHA256()).public_bytes(serialization.Encoding.DER)
+    return asn1_ocsp.OCSPResponse.load(der)
+
+
+def add_dss(pdf: bytes, *, certs=(), crls=(), ocsps=(), vri_for: str | None = None,
+            vri_only: bool = False) -> bytes:
+    """Append an incremental update adding a DSS with the given material.
+
+    ``vri_for`` names a signature field: the material then also goes into
+    that signature's VRI entry. pyHanko always fills the global arrays too;
+    ``vri_only`` removes them, leaving the material in the VRI entry only
+    (as some other producers write it).
+    """
+    from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
+    from pyhanko.pdf_utils.reader import PdfFileReader
+    from pyhanko.sign.validation import DocumentSecurityStore
+
+    sig_contents = None
+    if vri_for is not None:
+        reader = PdfFileReader(io.BytesIO(pdf))
+        sig = next(s for s in reader.embedded_signatures if s.field_name == vri_for)
+        sig_contents = sig.sig_object.raw_get("/Contents").original_bytes
+    writer = IncrementalPdfFileWriter(io.BytesIO(pdf))
+    dss = DocumentSecurityStore.supply_dss_in_writer(
+        writer, sig_contents, certs=list(certs), crls=list(crls), ocsps=list(ocsps))
+    if vri_only:
+        assert vri_for is not None
+        for key in ("/Certs", "/CRLs", "/OCSPs"):
+            dss.backing_pdf_object.pop(key, None)
+    out = io.BytesIO()
+    writer.write(out)
+    return out.getvalue()
+
+
+def add_document_timestamp(pdf: bytes, *, tsa: Identity | None = None,
+                           timestamp_dt: dt.datetime | None = None,
+                           field_name: str = "DocTS1") -> bytes:
+    """Append a PAdES document timestamp (/DocTimeStamp) from the local TSA."""
+    from pyhanko.pdf_utils.incremental_writer import IncrementalPdfFileWriter
+    from pyhanko.sign.signers import PdfTimeStamper
+
+    writer = IncrementalPdfFileWriter(io.BytesIO(pdf))
+    out = PdfTimeStamper(_timestamper(tsa, timestamp_dt), field_name=field_name).timestamp_pdf(
+        writer, "sha256")
+    return out.getvalue()
